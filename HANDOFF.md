@@ -16,7 +16,167 @@ read-only `SELECT` it:
 - compares with SQLite's `EXPLAIN QUERY PLAN`, advises on indexes, and explains the result
   with an optional AI copilot (works offline without a key).
 
-## How to run
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Database | **SQLite** via Python's standard-library `sqlite3` (any `.db` file) |
+| Backend | **Python 3.12**, **FastAPI** 0.141 + **Uvicorn**, **Pydantic** 2 / pydantic-settings for config |
+| SQL parsing | **sqlglot** 30.15 (SQLite dialect) — parsing, AST validation, and generating the rewritten SQL |
+| AI copilot | OpenAI Chat Completions over plain **httpx** (no SDK); optional, with an offline fallback |
+| Frontend | **React 18**, **TypeScript**, **Vite 5**, **Tailwind CSS 3**, **React Router 6** |
+| Visualization | **React Flow 11** (plan trees), **Recharts** (cost charts) |
+| Fonts | Inter (UI), JetBrains Mono (SQL and plans) |
+| Testing | **pytest** (+ FastAPI `TestClient`); frontend is checked by `tsc` strict + `vite build` |
+
+No ORM, no SQLAlchemy, no external services are required to run it.
+
+## How it works
+
+### The big picture
+
+```
+ React dashboard  --HTTP/JSON-->  FastAPI routes  -->  Orchestrator (the pipeline)
+                                                              |
+        parser -> statistics -> selectivity/cardinality -> plans + cost model
+              -> join-order search -> logical analysis -> rewriter -> index advisor
+                                                              |
+                                              DatabaseAdapter (interface)
+                                                              |
+                                                SqliteAdapter -> any .db file
+```
+
+The optimizer talks **only** to the `DatabaseAdapter` interface, never to SQLite directly,
+and contains no table or column names. Everything it knows comes from the connected file.
+
+### What happens on `POST /api/optimize`
+
+`optimizer/orchestrator.py` runs these steps in order:
+
+1. **Validate (`safety.py`).** Parse with sqlglot and accept only a single read-only `SELECT`
+   (checked on the AST, plus a keyword scan that ignores string literals). The connection also
+   sets `PRAGMA query_only` and is opened `mode=ro`.
+2. **Discover the schema (`sqlite_adapter.py`).** `sqlite_master` and
+   `PRAGMA table_info / index_list / index_info / foreign_key_list` give tables, columns,
+   keys, indexes and foreign keys.
+3. **Collect statistics.** SQL aggregates over the real data: row count, distinct count, null
+   count, min/max, and a most-common-values (MCV) histogram for low-cardinality columns.
+   Cached for `STATS_CACHE_TTL` seconds.
+4. **Parse to relational algebra (`parser.py`).** Builds a tree of Scan, Selection,
+   Projection, Join, Aggregate and Sort nodes. Columns are resolved against the discovered
+   schema (aliases, unqualified columns). Column-vs-column comparisons across tables are
+   recognised as join predicates.
+5. **Estimate selectivity and cardinality (`selectivity.py`, `cardinality.py`).**
+   - `col = v`: exact MCV frequency if `v` is in the histogram, else
+     `(1 - null_fraction) / distinct`.
+   - Ranges (`<`, `>`, `BETWEEN`): linear interpolation between min and max.
+   - `IS [NOT] NULL`: the null fraction. `AND` / `OR`: independence assumption.
+   - Equi-join size (System-R): `|A| * |B| / max(distinct(a), distinct(b))`.
+   - Each estimate reports its method and assumptions; fallbacks come from config.
+6. **Generate and cost physical plans (`physical_plans.py`, `cost_model.py`).**
+   - Access paths: sequential scan, or index scan when an index leads with a usable predicate.
+   - Join algorithms per step: nested loop, index nested loop (only if the inner key is
+     indexed), hash join, merge join (equi-joins only). The cheapest is kept.
+   - Costs are abstract units: I/O (pages) + CPU (rows) + memory, with constants from config.
+     Every formula is in `COST_MODEL.md`. This is an educational model, independent of SQLite's.
+7. **Search join orders (`join_optimizer.py`).** Exhaustive enumeration of connected
+   left-deep orders for up to 6 relations; System-R style dynamic programming above that.
+   Enumeration is deterministic, so ties resolve to the written order. The lowest-cost plan is
+   selected and the result explains why it won.
+8. **Logical analysis (`transformations.py`).** Predicate pushdown, projection pushdown and
+   join reordering, each re-costed. The headline estimate compares the best plan with **your
+   query as written**.
+9. **Compare with the engine (`explain_parser.py`).** Runs SQLite's `EXPLAIN QUERY PLAN`,
+   parses scan methods, index use and temp B-trees, and lists differences from our plan.
+10. **Benchmark (optional).** Warm-up runs are discarded; measured runs give min / max /
+    avg / median wall-clock time. Never mixed with cost.
+11. **Optimized query (`rewriter.py`).**
+    - Re-emits the query with the cost-based join order, pinned with `CROSS JOIN … ON`
+      (SQLite treats that as a fixed order). Tables, filters and the select list are untouched.
+    - Refuses unsafe cases: outer joins, subqueries, `LIMIT`, unresolved columns.
+      `SELECT *` keeps the written order because it fixes the output column order.
+    - Reported as a rewrite only if the estimated gain beats `MIN_ESTIMATED_GAIN_PCT`.
+    - **Verified:** both queries are executed and compared (same columns, same multiset of
+      rows). A failed or incomplete check withholds the rewrite.
+    - Both are benchmarked; "faster/slower" is claimed only if the measured ranges do not overlap.
+12. **Index advisor (`index_advisor.py`).** Candidate columns come from WHERE / JOIN /
+    ORDER BY / GROUP BY. Each is simulated by adding a hypothetical index to a **copy** of the
+    schema and re-running the optimizer. The index is simulated in our cost model, not by the
+    engine, and nothing is created unless `ALLOW_INDEX_CREATION=true` and the user confirms.
+13. **Save to history** (`history_store.py`, a JSON file) and return the result.
+
+The AI copilot (`copilot.py`) is called separately. It receives only a trimmed copy of this
+structured output, and its prompt forbids inventing metrics. Without an API key it builds a
+deterministic explanation from the same data.
+
+### Estimated vs measured
+
+Two kinds of numbers appear throughout and are never mixed:
+
+- **Estimated** — abstract cost-model units and row estimates. Predictions.
+- **Measured** — wall-clock milliseconds from running the query. Observations.
+
+### Example generation (`examples.py`)
+
+The example queries are built from foreign keys (joins), MCV histograms (filters on real
+values), and low-cardinality columns (aggregates). One example deliberately lists the largest
+table first with filters on the smaller ones, to exercise the rewriter. Each example is run
+before being offered, so it always returns rows.
+
+### Runtime database switching
+
+`get_adapter()` returns the current connection; `connect_database(path)` validates the file
+(exists, has the SQLite header, opens) and swaps it in. A failed switch leaves the previous
+connection active. The old connection is not closed explicitly, so in-flight requests can finish.
+
+## API endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/health`, `/api/config` | status; non-secret config |
+| GET | `/api/database` | connected database info |
+| POST | `/api/database/connect` | switch to another SQLite file |
+| GET | `/api/schema`, `/api/schema/tables`, `/api/schema/{table}` | schema discovery |
+| GET | `/api/statistics/{table}` | computed statistics |
+| GET | `/api/examples` | queries generated from the schema |
+| POST | `/api/validate` | is the SQL a valid read-only SELECT |
+| POST | `/api/optimize` | the full pipeline |
+| POST | `/api/explain`, `/api/benchmark` | engine plan; timing only |
+| POST | `/api/index-advisor` | hypothetical index analysis |
+| POST | `/api/index/create` | opt-in write (403 unless enabled) |
+| POST | `/api/copilot` | AI (or offline) explanation |
+| GET | `/api/history`, `/api/history/{id}` | saved results |
+
+Error codes: `400` unsafe or invalid SQL, `403` writes disabled, `404` unknown table or
+history id, `422` the query could not be analysed, `503` no database connected.
+
+## Frontend
+
+- **State:** one React context (`store.tsx`) holds the query, example list, last result,
+  active tab, theme and loading/error state. `api.ts` is a typed client for the endpoints above.
+- **Pages:** `Workspace` (editor plus 8 tabs: Summary, Optimized query, Plan, Candidates,
+  Rewrites, SQLite plan, Index advisor, Copilot), `SchemaExplorer`, `Statistics`, `History`.
+- **Editor:** a transparent `<textarea>` over an HTML-escaped, highlighted `<pre>` with
+  identical metrics, so no editor library is needed. `Ctrl+Enter` runs.
+- **Plan viewer:** React Flow with custom nodes, a cost-heat bar per node, collapsible subtrees,
+  and an inspector panel.
+- **Diff view:** a small line-level LCS diff (`lib/diff.ts`) highlights changed lines in the
+  original and optimized SQL.
+- **Theming:** CSS variables switched by `data-theme` (dark by default, light available).
+  Animations are short and disabled under `prefers-reduced-motion`.
+- **Database chip** in the top bar opens the switch-database popover.
+
+## Testing approach
+
+103 tests, run against **two unrelated schemas** (e-commerce and a library) so nothing can be
+secretly tied to one. They cover: parsing and safety, schema discovery, statistics,
+selectivity and cardinality, cost and join ordering, plan generation, the rewriter and its
+refusal cases, equivalence checking and the "don't over-claim" benchmark rule, the HTTP API,
+runtime database switching, the read-only guarantee, concurrency (fails without the lock),
+determinism across Python hash seeds, config wiring, and a database with awkward identifiers
+(`"Order Details"`). An AST-based test also fails if a demo table name appears in optimizer or
+database code.
+
 
 ```bash
 # Backend
