@@ -187,8 +187,8 @@ class IndexAdvisor:
         for alias, column, source in self._candidates():
             real = self.parsed.alias_to_table.get(alias, alias)
             ts = self.schema.get(real)
-            if ts is None or ts.column(column) is None:
-                continue
+            if ts is None or ts.column(column) is None or real in getattr(self.stats, "virtual", {}):
+                continue                     # no index can be created on a CTE or derived table
             hypo_cost, affected = self._cost_with_index(real, [column])
             if affected == "already-indexed":
                 continue

@@ -171,6 +171,9 @@ class PhysicalPlanner:
 
         # Sequential scan (+ filter for local predicates)
         scan_cost = self.cost.seq_scan(info.row_count)
+        built = getattr(self.stats, "virtual_cost", {}).get(info.real)
+        if built:                       # a CTE / derived table is computed before it can be read
+            scan_cost = scan_cost + CostBreakdown(cpu=built)
         scan = PhysicalPlan(
             "SeqScan", [], info.row_count, scan_cost, scan_cost.total,
             f"Full scan of {info.real} ({info.row_count} rows); no index required.",

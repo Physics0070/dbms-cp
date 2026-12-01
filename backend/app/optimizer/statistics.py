@@ -21,13 +21,20 @@ class StatisticsProvider:
     def __init__(self, adapter: DatabaseAdapter):
         self.adapter = adapter
         self._schema: Optional[dict[str, TableSchema]] = None
+        # virtual relations (CTEs, FROM subqueries) of the query being analysed: estimated, never
+        # read from the database (see virtual.py)
+        self.virtual: dict[str, TableStatistics] = {}
+        self.virtual_schema: dict[str, TableSchema] = {}
+        self.virtual_cost: dict[str, float] = {}
 
     def schema(self) -> dict[str, TableSchema]:
         if self._schema is None:
             self._schema = self.adapter.get_schema()
-        return self._schema
+        return {**self._schema, **self.virtual_schema} if self.virtual_schema else self._schema
 
     def table_stats(self, real_table: str) -> TableStatistics:
+        if real_table in self.virtual:
+            return self.virtual[real_table]
         return self.adapter.get_statistics(real_table)
 
     def row_count(self, real_table: str) -> int:
@@ -45,6 +52,8 @@ class StatisticsProvider:
         return self.column_stats(real, column)
 
     def sample_sql(self, real_table: str, k: int) -> Optional[str]:
+        if real_table in self.virtual:
+            return None
         cache = self.adapter.__dict__.setdefault("_sample_sql_cache", {})
         key = (real_table, k)
         if key not in cache:
@@ -87,6 +96,11 @@ class StatisticsProvider:
         return result
 
     def histogram(self, real_table: str, column: str) -> Optional[list[tuple]]:
+        if real_table in self.virtual:
+            return None
+        return self._histogram(real_table, column)
+
+    def _histogram(self, real_table: str, column: str) -> Optional[list[tuple]]:
         """Equi-depth histogram of the non-NULL values: [(low, high, count), ...] in order.
 
         Built from the data with NTILE, only for columns a range predicate needs, and cached

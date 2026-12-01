@@ -1,6 +1,7 @@
 """Optimize / validate / explain / benchmark / copilot endpoints."""
 from __future__ import annotations
 
+from ...optimizer.virtual import UnsupportedQuery
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -54,6 +55,8 @@ def optimize(req: OptimizeRequest, adapter: SqliteAdapter = Depends(adapter_dep)
         )
     except UnsafeQueryError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except UnsupportedQuery as e:
+        raise HTTPException(status_code=422, detail=f"Not supported by the optimizer: {e}. The query was not analysed.")
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Optimization failed: {e}")
     if req.save_history:
