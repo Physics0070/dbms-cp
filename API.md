@@ -65,8 +65,10 @@ transformations), `explain` (SQLite plan comparison), `optimized_query`, `benchm
 `index_advisor`, `summary`, and a `history_id`. `400` for non-read-only SQL.
 
 `optimized_query.status` is one of:
-- `rewritten` — a reconstructed SQL (`sql`) that changes the join order (pinned with
-  `CROSS JOIN … ON`) when the cost model estimates a gain over the query as written. It is only returned after the database confirms it yields the same columns and the
+- `rewritten` — a reconstructed SQL (`sql`): either the rewrite engine's output (subquery
+  decorrelation, semi-/anti-joins, join elimination, simplification, … listed in `changes`; see
+  [REWRITE_ENGINE.md](REWRITE_ENGINE.md)) or a join-order change pinned with `CROSS JOIN … ON`, when the
+  cost model estimates a gain over the query as written. It is only returned after the database confirms it yields the same columns and the
   same multiset of rows (`equivalence`). When `benchmark` is requested, both queries are timed
   and `benchmark.verdict` is `faster`/`slower` only if the measured ranges do not overlap,
   otherwise `indistinguishable`. `estimated` carries cost-model numbers and is labelled as such.
@@ -75,6 +77,12 @@ transformations), `explain` (SQLite plan comparison), `optimized_query`, `benchm
   columns, where a rewrite is not provably safe.
 - `rejected` / `unverified` — a candidate rewrite failed (or could not complete) verification
   and is withheld from the optimized output.
+
+Optional fields (added, not required by older clients): `transformations_rejected`
+(`[{name, reason}]`), `rewrite_candidates` (`[{transformations, estimated_cost, selected}]`),
+`rewrite_timings_ms` (`parse_and_qualify`, `transformations`, `costing`, `verification`) and, for
+engine rewrites, `equivalence.adversarial` (`{datasets, passed, non_empty_results, failures}`) and
+`equivalence.row_order_identical`.
 
 ### `POST /api/validate`
 `{ "sql": "..." }` → `{ "valid": bool, "message": str }`.

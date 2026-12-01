@@ -30,8 +30,10 @@
 - Join enumeration considers **left-deep** trees of the join graph (all of them for small
   queries, System-R DP for larger). Bushy plans and cross-product orders of a connected graph
   are not enumerated; queries with an outer join keep their written order.
-- Subqueries are *estimated* as semi-/anti-joins but never unnested or rewritten; derived
-  tables in FROM, CTE flattening and window functions are not planned.
+- The planner *estimates* subqueries as semi-/anti-joins; the SQL rewrite engine
+  ([REWRITE_ENGINE.md](REWRITE_ENGINE.md)) unnests correlated scalar/aggregate subqueries, EXISTS,
+  NOT EXISTS and NOT-NULL NOT IN, but not correlated IN, CTEs or subqueries in aggregating queries.
+  Rewrites are verified by execution (evidence, not proof) and only for SQLite.
 - The physical operators are a cost simulation. The connected engine executes the query with
   its own planner; the plan shown is what the cost model would pick, compared with the engine's
   `EXPLAIN` where available.

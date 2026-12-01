@@ -1,0 +1,431 @@
+{
+  "database": "optimizer_demo.db",
+  "warmup": 2,
+  "runs": 7,
+  "python": "3.12.9",
+  "results": [
+    {
+      "name": "mad_query",
+      "status": "rewritten",
+      "engine_total_ms": 2491.78,
+      "engine_timings_ms": {
+        "parse_and_qualify": 3.115,
+        "costing": 27.652,
+        "transformations": 64.095,
+        "verification": 2396.768
+      },
+      "transformations": [
+        "Join elimination (p, oi, o)",
+        "Subquery decorrelation (o_agg)",
+        "Subquery decorrelation (o_agg2)",
+        "Aggregate reuse in ORDER BY (total_spending)",
+        "Semi-join (orders_semi)",
+        "DISTINCT elimination"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 1598883.8931,
+        "after_cost": 81287.1281,
+        "improvement_pct": 94.92
+      },
+      "candidates_costed": 4,
+      "verification": {
+        "connected_equal": true,
+        "rows": 273,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 2246.7387,
+          "min_ms": 1467.7248,
+          "max_ms": 2382.0833
+        },
+        "rewritten": {
+          "median_ms": 2.9748,
+          "min_ms": 2.9091,
+          "max_ms": 3.1014
+        },
+        "verdict": "faster",
+        "median_change_pct": 99.87
+      },
+      "rewritten_sql": "SELECT\n  c.customer_id,\n  c.name,\n  c.email,\n  c.city,\n  c.country,\n  COALESCE(o_agg.total_orders, 0) AS total_orders,\n  o_agg.total_spending AS total_spending,\n  COALESCE(o_agg2.products_purchased, 0) AS products_purchased,\n  COALESCE(o_agg2.categories_purchased, 0) AS categories_purchased\nFROM customers AS c\nLEFT JOIN (\n  SELECT\n    o.customer_id,\n    COUNT(*) AS total_orders,\n    SUM(o.total) AS total_spending\n  FROM orders AS o\n  GROUP BY\n    o.customer_id\n) AS o_agg\n  ON o_agg.customer_id = c.customer_id\nLEFT JOIN (\n  SELECT\n    o.customer_id,\n    COUNT(DISTINCT oi.product_id) AS products_purchased,\n    COUNT(DISTINCT p.category_id) AS categories_purchased\n  FROM orders AS o\n  JOIN order_items AS oi\n    ON o.order_id = oi.order_id\n  LEFT JOIN products AS p\n    ON oi.product_id = p.product_id\n  GROUP BY\n    o.customer_id\n) AS o_agg2\n  ON o_agg2.customer_id = c.customer_id\nJOIN (\n  SELECT DISTINCT\n    orders.customer_id\n  FROM orders\n  WHERE\n    orders.total > 0\n) AS orders_semi\n  ON orders_semi.customer_id = c.customer_id\nORDER BY\n  total_spending DESC"
+    },
+    {
+      "name": "scalar_count_per_customer",
+      "status": "rewritten",
+      "engine_total_ms": 37.59,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.528,
+        "costing": 0.79,
+        "transformations": 3.519,
+        "verification": 32.721
+      },
+      "transformations": [
+        "Subquery decorrelation (o_agg)"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 20549.13,
+        "after_cost": 4651.4043,
+        "improvement_pct": 77.36
+      },
+      "candidates_costed": 2,
+      "verification": {
+        "connected_equal": true,
+        "rows": 500,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 27.7056,
+          "min_ms": 26.6921,
+          "max_ms": 33.4775
+        },
+        "rewritten": {
+          "median_ms": 0.6348,
+          "min_ms": 0.6153,
+          "max_ms": 1.026
+        },
+        "verdict": "faster",
+        "median_change_pct": 97.71
+      },
+      "rewritten_sql": "SELECT\n  c.customer_id,\n  c.name,\n  COALESCE(o_agg.n, 0) AS n\nFROM customers AS c\nLEFT JOIN (\n  SELECT\n    o.customer_id,\n    COUNT(*) AS n\n  FROM orders AS o\n  GROUP BY\n    o.customer_id\n) AS o_agg\n  ON o_agg.customer_id = c.customer_id"
+    },
+    {
+      "name": "above_customer_average",
+      "status": "rewritten",
+      "engine_total_ms": 133.79,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.49,
+        "costing": 1.737,
+        "transformations": 5.294,
+        "verification": 126.239
+      },
+      "transformations": [
+        "Subquery decorrelation (o2_agg)"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 82199.8526,
+        "after_cost": 18342.6225,
+        "improvement_pct": 77.69
+      },
+      "candidates_costed": 2,
+      "verification": {
+        "connected_equal": true,
+        "rows": 779,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 123.2275,
+          "min_ms": 116.0211,
+          "max_ms": 141.318
+        },
+        "rewritten": {
+          "median_ms": 1.0396,
+          "min_ms": 1.0041,
+          "max_ms": 1.0996
+        },
+        "verdict": "faster",
+        "median_change_pct": 99.16
+      },
+      "rewritten_sql": "SELECT\n  o.order_id,\n  o.total\nFROM orders AS o\nLEFT JOIN (\n  SELECT\n    o2.customer_id,\n    AVG(o2.total) AS agg\n  FROM orders AS o2\n  GROUP BY\n    o2.customer_id\n) AS o2_agg\n  ON o2_agg.customer_id = o.customer_id\nWHERE\n  o.total > o2_agg.agg"
+    },
+    {
+      "name": "exists_semi_join",
+      "status": "rewritten",
+      "engine_total_ms": 33.96,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.947,
+        "costing": 2.335,
+        "transformations": 6.031,
+        "verification": 24.552
+      },
+      "transformations": [
+        "Semi-join (o_semi)"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 20022.1319,
+        "after_cost": 4666.88,
+        "improvement_pct": 76.69
+      },
+      "candidates_costed": 2,
+      "verification": {
+        "connected_equal": true,
+        "rows": 270,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 17.3703,
+          "min_ms": 17.1684,
+          "max_ms": 24.8187
+        },
+        "rewritten": {
+          "median_ms": 0.4869,
+          "min_ms": 0.4731,
+          "max_ms": 0.554
+        },
+        "verdict": "faster",
+        "median_change_pct": 97.2
+      },
+      "rewritten_sql": "SELECT\n  c.*\nFROM customers AS c\nJOIN (\n  SELECT DISTINCT\n    o.customer_id\n  FROM orders AS o\n  WHERE\n    o.total > 500\n) AS o_semi\n  ON o_semi.customer_id = c.customer_id"
+    },
+    {
+      "name": "not_exists_anti_join",
+      "status": "rewritten",
+      "engine_total_ms": 30.24,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.44,
+        "costing": 1.703,
+        "transformations": 4.469,
+        "verification": 23.593
+      },
+      "transformations": [
+        "Anti-join (o_anti)"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 20021.995,
+        "after_cost": 4660.2339,
+        "improvement_pct": 76.72
+      },
+      "candidates_costed": 2,
+      "verification": {
+        "connected_equal": true,
+        "rows": 227,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 17.4667,
+          "min_ms": 17.2014,
+          "max_ms": 17.5927
+        },
+        "rewritten": {
+          "median_ms": 0.5064,
+          "min_ms": 0.4948,
+          "max_ms": 0.8685
+        },
+        "verdict": "faster",
+        "median_change_pct": 97.1
+      },
+      "rewritten_sql": "SELECT\n  c.*\nFROM customers AS c\nLEFT JOIN (\n  SELECT DISTINCT\n    o.customer_id\n  FROM orders AS o\n) AS o_anti\n  ON o_anti.customer_id = c.customer_id\nWHERE\n  o_anti.customer_id IS NULL"
+    },
+    {
+      "name": "not_in_not_null_keys",
+      "status": "rewritten",
+      "engine_total_ms": 11.97,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.446,
+        "costing": 2.122,
+        "transformations": 3.431,
+        "verification": 5.939
+      },
+      "transformations": [
+        "Anti-join (orders_anti)"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 6285.0453,
+        "after_cost": 4660.2339,
+        "improvement_pct": 25.85
+      },
+      "candidates_costed": 2,
+      "verification": {
+        "connected_equal": true,
+        "rows": 227,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 0.4228,
+          "min_ms": 0.4118,
+          "max_ms": 0.4441
+        },
+        "rewritten": {
+          "median_ms": 0.4786,
+          "min_ms": 0.4745,
+          "max_ms": 0.5693
+        },
+        "verdict": "slower",
+        "median_change_pct": -13.2
+      },
+      "rewritten_sql": "SELECT\n  customers.*\nFROM customers\nLEFT JOIN (\n  SELECT DISTINCT\n    orders.customer_id\n  FROM orders\n) AS orders_anti\n  ON orders_anti.customer_id = customers.customer_id\nWHERE\n  orders_anti.customer_id IS NULL"
+    },
+    {
+      "name": "eager_aggregation",
+      "status": "rewritten",
+      "engine_total_ms": 13.02,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.462,
+        "costing": 1.155,
+        "transformations": 4.24,
+        "verification": 7.131
+      },
+      "transformations": [
+        "Eager aggregation (oi_pre)"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 3458.9165,
+        "after_cost": 1898.3493,
+        "improvement_pct": 45.12
+      },
+      "candidates_costed": 2,
+      "verification": {
+        "connected_equal": true,
+        "rows": 8,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 1.0543,
+          "min_ms": 1.0462,
+          "max_ms": 1.3791
+        },
+        "rewritten": {
+          "median_ms": 0.9838,
+          "min_ms": 0.9788,
+          "max_ms": 1.3547
+        },
+        "verdict": "indistinguishable",
+        "median_change_pct": 6.69
+      },
+      "rewritten_sql": "SELECT\n  p.category_id,\n  SUM(oi_pre.sum_quantity) AS qty,\n  CAST(SUM(oi_pre.sum_unit_price) AS REAL) / SUM(oi_pre.cnt_unit_price) AS avg_price\nFROM products AS p\nJOIN (\n  SELECT\n    oi.product_id,\n    SUM(oi.quantity) AS sum_quantity,\n    SUM(oi.unit_price) AS sum_unit_price,\n    COUNT(oi.unit_price) AS cnt_unit_price\n  FROM order_items AS oi\n  GROUP BY\n    oi.product_id\n) AS oi_pre\n  ON oi_pre.product_id = p.product_id\nGROUP BY\n  p.category_id"
+    },
+    {
+      "name": "distinct_left_join",
+      "status": "rewritten",
+      "engine_total_ms": 6.72,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.298,
+        "costing": 0.174,
+        "transformations": 1.363,
+        "verification": 4.863
+      },
+      "transformations": [
+        "Join elimination (o)"
+      ],
+      "rejected": [
+        "DISTINCT elimination: DISTINCT kept: the output rows are not provably unique."
+      ],
+      "estimated": {
+        "before_cost": 6350.0879,
+        "after_cost": 21.25,
+        "improvement_pct": 99.67
+      },
+      "candidates_costed": 1,
+      "verification": {
+        "connected_equal": true,
+        "rows": 500,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 0.2905,
+          "min_ms": 0.2875,
+          "max_ms": 0.6736
+        },
+        "rewritten": {
+          "median_ms": 0.2681,
+          "min_ms": 0.2673,
+          "max_ms": 0.2795
+        },
+        "verdict": "faster",
+        "median_change_pct": 7.71
+      },
+      "rewritten_sql": "SELECT DISTINCT\n  c.name\nFROM customers AS c"
+    },
+    {
+      "name": "contradiction",
+      "status": "rewritten",
+      "engine_total_ms": 5.64,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.23,
+        "costing": 0.467,
+        "transformations": 1.496,
+        "verification": 3.423
+      },
+      "transformations": [
+        "Predicate simplification"
+      ],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 40.0038,
+        "after_cost": 0.0,
+        "improvement_pct": 100.0
+      },
+      "candidates_costed": 1,
+      "verification": {
+        "connected_equal": true,
+        "rows": 0,
+        "adversarial_passed": 7,
+        "adversarial_datasets": 7
+      },
+      "execution": {
+        "original": {
+          "median_ms": 0.0982,
+          "min_ms": 0.0941,
+          "max_ms": 0.1044
+        },
+        "rewritten": {
+          "median_ms": 0.0199,
+          "min_ms": 0.0196,
+          "max_ms": 0.0201
+        },
+        "verdict": "faster",
+        "median_change_pct": 79.74
+      },
+      "rewritten_sql": "SELECT\n  *\nFROM orders\nWHERE\n  FALSE"
+    },
+    {
+      "name": "plain_filter",
+      "status": "no_change",
+      "engine_total_ms": 2.16,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.181,
+        "costing": 0.511,
+        "transformations": 1.329
+      },
+      "transformations": [],
+      "rejected": [],
+      "estimated": {
+        "before_cost": 44.996,
+        "after_cost": 44.996,
+        "improvement_pct": 0.0
+      },
+      "candidates_costed": 1
+    },
+    {
+      "name": "not_in_nullable",
+      "status": "no_change",
+      "engine_total_ms": 6.28,
+      "engine_timings_ms": {
+        "parse_and_qualify": 0.297,
+        "costing": 2.288,
+        "transformations": 3.451
+      },
+      "transformations": [],
+      "rejected": [
+        "NOT IN to anti-join: NOT IN (SELECT customers.city FROM customers WHERE customers.country = 'India') kept: NOT IN returns no rows when the subquery yields a NULL and is UNKNOWN for a NULL outer value; NOT EXISTS/anti-join would keep those rows. Rewriting needs both columns to be NOT NULL by constraint, which is not the case here."
+      ],
+      "estimated": {
+        "before_cost": 3207.1618,
+        "after_cost": 3207.1618,
+        "improvement_pct": 0.0
+      },
+      "candidates_costed": 1
+    }
+  ]
+}

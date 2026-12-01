@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     benchmark_runs: int = 5
     equivalence_row_cap: int = 50000     # max rows compared when verifying a rewrite
     min_estimated_gain_pct: float = 0.5  # below this a rewrite is not reported as an optimization
+    rewrite_max_candidates: int = 24     # SQL rewrite candidates costed per query
+    rewrite_budget_ms: float = 1500.0    # planning-time budget for the rewrite candidate search
+    rewrite_verify_datasets: int = 6     # generated adversarial datasets per verification (plus one empty)
 
     # --- Misc ---------------------------------------------------------------
     history_limit: int = 200

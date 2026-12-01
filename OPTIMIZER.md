@@ -117,9 +117,18 @@ not execute the query. Measured on the 40k-order benchmark DB, a 4-table join: p
 of which 763 ms is the 7 benchmark executions; optimizer overhead 14 ms. The index advisor reuses
 the selected plan's cost as its baseline and the logical analysis reuses the join search.
 
-## 8. Optimized-query reconstruction (`rewriter.py`)
+## 8. Optimized-query reconstruction (`sql_rewrite/`, then `rewriter.py`)
 
-The one thing a rewrite can control is **join order**. SQLite already applies single-table
+First the **SQL rewrite engine** runs: predicate simplification, LEFT JOIN elimination, correlated
+subquery decorrelation into grouped derived tables, IN/EXISTS/NOT EXISTS/NOT IN to semi-/anti-joins,
+eager aggregation, pushdown, projection pruning and DISTINCT/GROUP BY elimination, each with proven
+preconditions, chosen by a SQL-level cost model and verified on the connected database plus generated
+adversarial databases. See [REWRITE_ENGINE.md](REWRITE_ENGINE.md). If it produces no verified rewrite,
+the join-order rewrite below runs, and the response lists both the engine's rejection reasons and its own.
+
+### Join-order rewrite
+
+The one thing this rewrite can control is **join order**. SQLite already applies single-table
 filters at the scan, so wrapping them in subqueries changes the SQL text but not the plan (and
 measured slower in testing); pushdown and projection are reported in the analysis tabs instead
 of being emitted.

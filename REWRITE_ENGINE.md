@@ -1,0 +1,161 @@
+# SQL Rewrite Engine
+
+`backend/app/optimizer/sql_rewrite/` turns a SELECT into a different, executable SELECT when it can
+show the two return the same result. It is deterministic and AST-based (`sqlglot`); no LLM is
+involved. Its output feeds the existing **Optimized** tab (`optimized_query` in `/api/optimize`).
+
+| File | Role |
+|---|---|
+| `common.py` | Scope-aware column qualification (each column records which SELECT owns it, so `orders o` inside a subquery is never confused with `orders o` outside), uniqueness and join helpers |
+| `rules.py` | The transformations: preconditions, rewrite, explanation, rejection reason |
+| `cost.py` | SQL-level cost estimate of a candidate (derived tables, per-row correlated subqueries, SQLite's automatic indexes) |
+| `verify.py` | Bag-semantics equivalence on the connected DB and on generated adversarial databases |
+| `engine.py` | Pipeline, candidate search under a budget, output-name preservation, verification loop |
+
+## Pipeline
+
+Every candidate is built by the same ordered pipeline. Each rule checks its own preconditions
+and either rewrites (recording *what / why / trade-off*) or records why it did not.
+
+1. **Predicate simplification** — constant folding (`2 * 50` → `100`; SQLite integer division
+   respected), constant comparisons, `TRUE`/`FALSE` absorption, duplicate conjuncts, range merging
+   (`x > 100 AND x > 50` → `x > 100`), `x = a OR x = b` → `x IN (a, b)`, `NOT (x > 1)` → `x <= 1`,
+   double NOT. Contradictions (`x > 500 AND x < 100`, `x = 1 AND x = 2`) become `FALSE` only at the top
+   of a WHERE/ON/HAVING (not under NOT), where FALSE and NULL behave the same.
+2. **LEFT JOIN elimination** — a LEFT JOIN whose table is not referenced outside its own ON clause
+   is removed when either its ON clause equates a unique key (at most one match, so no row is
+   repeated) or the query is `SELECT DISTINCT` without aggregates (repeats are removed anyway).
+   Applied leaf-first, so chains (`o → oi → p`) disappear together. **INNER** joins are never
+   eliminated: that needs every row to have a match, i.e. an *enforced* NOT NULL foreign key, and
+   SQLite does not enforce foreign keys by default.
+3. **Scalar subquery decorrelation** *(cost-chosen on/off)* — a correlated scalar subquery
+   `(SELECT agg FROM … WHERE inner.k = outer.k AND local)` becomes
+   `LEFT JOIN (SELECT inner.k, agg … WHERE local GROUP BY inner.k) d ON d.k = outer.k`.
+   - Correlation must be `inner column = outer column` equalities only; no other outer references.
+   - Empty input: `COUNT` → `COALESCE(d.v, 0)`; `SUM/AVG/MIN/MAX` stay `d.v` (NULL, as SQL says); any
+     other expression over aggregates gets its empty-input value evaluated by the engine and is
+     wrapped as `CASE WHEN d.k IS NULL THEN <value> ELSE d.v END`.
+   - Subqueries with the same FROM, filters and correlation share **one** derived table (each distinct
+     aggregate computed once). A subquery whose FROM adds inner joins to another's is merged into it
+     with those joins turned into LEFT JOINs, only when every aggregate is duplicate-insensitive
+     (`COUNT(DISTINCT)`, `MIN`, `MAX`) and the extra tables' aggregates read plain columns of those
+     tables (NULL-extended rows are then ignored).
+   - An ORDER BY subquery identical to a select-list one is replaced by that output column.
+   - A non-aggregate lookup becomes `LEFT JOIN table ON <unique key>` only when the correlation covers
+     a unique key; otherwise it could match several rows and is rejected.
+   - Not applied when the outer query aggregates, has window functions or RIGHT/FULL joins, or the
+     subquery uses GROUP BY/HAVING/LIMIT, order-dependent aggregates (`GROUP_CONCAT`) or bare columns.
+4. **IN / EXISTS / NOT EXISTS / NOT IN** *(cost-chosen per subquery: keep or rewrite)*, top-level
+   WHERE conjuncts only:
+   - `x IN (uncorrelated)` → `EXISTS (… AND key = x)` or `JOIN (SELECT DISTINCT key …) s ON s.key = x`.
+     In a top-level WHERE conjunct a NULL from IN rejects the row exactly like FALSE.
+   - correlated `EXISTS` (equality correlation, no aggregate/GROUP BY/LIMIT>1) → semi-join on a DISTINCT key set.
+   - `NOT EXISTS` → `LEFT JOIN (SELECT DISTINCT key …) s … WHERE s.key IS NULL` (a matched key is never NULL).
+   - `NOT IN` → anti-join **only** when both columns are NOT NULL by constraint and not on a
+     NULL-extended side. Otherwise rejected: one NULL in the subquery makes `NOT IN` return nothing.
+   - `SELECT *` is expanded to `a.*, b.*` first so an added join never adds output columns.
+5. **Eager aggregation** *(cost-chosen)* — `GROUP BY` over `A JOIN B ON B.k = A.c` where every aggregate
+   reads only B: B is grouped by its join key first. COUNT → SUM of partial counts, SUM → SUM of partial
+   sums, MIN/MAX of partial MIN/MAX, **AVG → `CAST(SUM(partial sums) AS REAL) / SUM(partial counts)`** (an
+   average of averages would be wrong). Valid for inner joins with no uniqueness assumption. Rejected
+   for `COUNT(DISTINCT …)`/DISTINCT aggregates (not decomposable), outer joins, and filters or
+   aggregates that span both tables.
+6. **Redundant GROUP BY elimination** — GROUP BY a unique key, no aggregates, every join at most one match.
+7. **Predicate pushdown into derived tables** — a simple outer filter (comparison/BETWEEN/IN-list with
+   literals) on a derived table's grouping column, or on an outer column its ON clause equates with one,
+   is copied into the derived table's WHERE. The outer filter stays, so rows no longer produced could only
+   have matched rows the filter removes anyway.
+8. **Projection pushdown** — unused columns of derived tables are dropped (not for DISTINCT derived
+   tables or ordinal GROUP BY/ORDER BY).
+9. **DISTINCT elimination** — when the select list holds a unique key of the first table and every join
+   matches at most one row (unique key, GROUP BY key or DISTINCT key), or all GROUP BY keys are selected.
+
+Finally, output names are restored: SQLite names an unaliased expression after its text, so a
+changed item gets an alias with the original name (`"COUNT(*)"`).
+
+**Not implemented (rejected for the stated reason, or listed in Limitations):** CTE inlining
+(`WITH` queries are left as written), bushy join trees (SQLite executes left-deep nested loops; a bushy
+shape needs derived tables, which forces materialisation), inner-join elimination (no enforced FKs),
+unnesting of correlated `IN`, decorrelation inside aggregating outer queries, rewriting under
+`RIGHT/FULL` joins, common-subexpression extraction beyond identical subqueries.
+
+## Cost-based selection
+
+Decorrelation, eager aggregation and each IN/EXISTS site are choices. The engine builds the default
+candidate, tries each alternative greedily, and costs every candidate with `cost.py` (correlated
+subqueries × outer rows, derived tables once, automatic-index build for unindexed join keys,
+DISTINCT/GROUP BY/ORDER BY passes). Limits: `REWRITE_MAX_CANDIDATES` (24) and `REWRITE_BUDGET_MS`
+(1500); hitting either is reported. The cheapest candidate that differs from the input is used only if
+it beats the query as written by more than `MIN_ESTIMATED_GAIN_PCT`. Estimates are cost units, never
+milliseconds, and are labelled as estimates.
+
+## Verification
+
+Up to three cheapest candidates are verified in order; the first that passes is returned.
+
+- **Connected database:** both queries run; same column names, same order, same multiset of rows
+  (duplicates and NULLs counted; floats compared to 12 significant digits). Results over
+  `EQUIVALENCE_ROW_CAP` rows are not verified, so no rewrite is shown for them.
+- **Generated adversarial databases** (`REWRITE_VERIFY_DATASETS`, default 6, plus one with every table
+  empty): same DDL and constraints, tiny value domains so keys collide and rows repeat, NULLs in nullable
+  columns, foreign keys that point nowhere, randomly emptied tables, and the query's own literals mixed in.
+  A test (`test_adversarial_datasets_catch_a_wrong_rewrite`) confirms they expose `NOT IN` → `NOT EXISTS`
+  on a nullable column, which the connected data alone does not.
+
+Passing is **evidence for those databases, not a proof** for all databases, and the response says so.
+Rows tied on the ORDER BY keys may come back in a different order (SQL leaves ties unspecified);
+`row_order_identical` reports whether the sequences matched exactly.
+
+## The MAD query
+
+[`backend/tests/mad_query.sql`](backend/tests/mad_query.sql): SELECT DISTINCT over customers with three
+LEFT JOINs, four correlated scalar subqueries, an IN filter and an ORDER BY subquery.
+
+| Opportunity | Decision | Proof / reason |
+|---|---|---|
+| Remove `LEFT JOIN orders/order_items/products` | **applied** | none of their columns is used outside their ON clauses, and the query is DISTINCT without aggregates |
+| `total_orders`, `total_spending`, ORDER BY sum | **one derived table `o_agg`** | same FROM / filter / correlation; COUNT → COALESCE(…, 0), SUM stays NULL without orders |
+| `products_purchased`, `categories_purchased` | **one derived table `o_agg2`** | FROMs differ by `JOIN products`; both aggregates are COUNT(DISTINCT), and the products one reads a products column, so `LEFT JOIN products` keeps both exact |
+| ORDER BY subquery | **reuses `total_spending`** | identical to the select-list subquery after decorrelation |
+| `IN (SELECT customer_id …)` | **semi-join** `JOIN (SELECT DISTINCT customer_id … WHERE total > 0) orders_semi` (cost-chosen over keeping IN and over EXISTS) | top-level WHERE conjunct, so NULL ≡ FALSE; DISTINCT key set, so no outer row is repeated |
+| `DISTINCT` | **removed** | after the rewrite: select list holds `customers.customer_id` (PK) and every join is on a GROUP BY or DISTINCT key (at most one match) |
+
+Result (demo DB, 273 rows): verified on the connected database and 7/7 adversarial databases.
+Measured with 2 warm-ups and 7 runs: original median **2246.7 ms** (1467.7–2382.1), rewritten
+**2.98 ms** (2.91–3.10).
+
+## Measurements (`python bench/rewrite_bench.py --db optimizer_demo.db`)
+
+Execution medians with [min–max]; verdict only when ranges do not overlap. Results: `bench/results/rewrite_demo.json`.
+
+| Query | Rewrites applied | Original | Rewritten | Verdict |
+|---|---|---:|---:|---|
+| MAD query | join elim., 2 decorrelations, ORDER BY reuse, semi-join, DISTINCT elim. | 2246.7 [1467.7–2382.1] | 2.98 [2.91–3.10] | faster |
+| COUNT per customer (scalar) | decorrelation | 27.7 [26.7–33.5] | 0.64 [0.62–1.03] | faster |
+| orders above the customer's average | decorrelation (AVG in WHERE) | 123.2 [116.0–141.3] | 1.04 [1.00–1.10] | faster |
+| EXISTS | semi-join | 17.4 [17.2–24.8] | 0.49 [0.47–0.55] | faster |
+| NOT EXISTS | anti-join | 17.5 [17.2–17.6] | 0.51 [0.50–0.87] | faster |
+| NOT IN on NOT NULL keys | anti-join | 0.42 [0.41–0.44] | 0.48 [0.47–0.57] | **slower** (estimate was wrong; the UI says keep the original) |
+| category totals over order_items | eager aggregation | 1.05 [1.05–1.38] | 0.98 [0.98–1.36] | indistinguishable |
+| DISTINCT + unused LEFT JOIN | join elimination | 0.29 [0.29–0.67] | 0.27 [0.27–0.28] | faster |
+| contradictory range | WHERE FALSE | 0.098 [0.094–0.104] | 0.020 [0.020–0.020] | faster |
+| plain filter | none (nothing to improve) | — | — | — |
+| NOT IN on nullable column | none (rejected: NULL semantics) | — | — | — |
+
+The previous rewriter (join-order pinning only) produced a rewrite for none of these 11 queries.
+
+**Overhead.** Engine planning (parse, transformations, costing) was 2–80 ms on this workload. Verification
+executes the original query once more on the connected database, so its cost equals one run of the
+original (2.3 s for the MAD query) plus milliseconds for the generated datasets. That is included in
+`optimization_time_ms`; `optimized_query.rewrite_timings_ms` breaks it down.
+
+## Limitations
+
+- SQLite only: other engines get the analysis, not a rewrite (verification datasets are SQLite).
+- The rules cover single SELECT statements; CTEs, set operations and derived tables nested in
+  subqueries are left alone. Correlated `IN`, correlation through non-equality predicates and
+  subqueries inside aggregating outer queries are rejected with a reason.
+- The SQL cost model is a model: one measured case (NOT IN anti-join) ran slower than estimated. The
+  measured verdict is always shown above the estimate.
+- Verification is evidence on the connected and generated databases, not a proof. Generated data uses
+  small domains and may miss value-specific behaviour (e.g. collation-sensitive text).

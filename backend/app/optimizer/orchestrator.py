@@ -19,16 +19,86 @@ from .join_optimizer import JoinOptimizer
 from .parser import parse_query
 from .physical_plans import PhysicalPlanner
 from .rewriter import compare_benchmarks, rewrite_query, verify_equivalent
+from .sql_rewrite import rewrite_sql
 from .statistics import StatisticsProvider
 from .transformations import LogicalOptimizer
 
 
+def _engine_report(adapter, parsed, eng: dict, logical: dict, original_benchmark, run_benchmark) -> dict:
+    """Response block for a verified SQL-to-SQL rewrite (same shape as the join-order rewrite)."""
+    overall = logical["overall"]
+    est = eng["estimated"]
+    report = {
+        "status": "rewritten",
+        "original_sql": parsed.sql.strip(),
+        "original_pretty": parsed.ast.sql(dialect=adapter.dialect, pretty=True),
+        "sql": eng["sql"],
+        "changes": eng["changes"],
+        "reasons": [f"{r['name']}: {r['reason']}" for r in eng["rejections"]],
+        "original_order": list(parsed.alias_to_table.keys()),
+        "join_order": list(parsed.alias_to_table.keys()),
+        "estimated": {
+            "before_cost": est["before_cost"], "after_cost": est["after_cost"],
+            "improvement_pct": est["improvement_pct"],
+            "baseline": "SQL-level cost model: your query as written, correlated subqueries charged once per outer row.",
+            "naive_cost": overall["naive_cost"], "naive_improvement_pct": overall["naive_improvement_pct"],
+            "naive_baseline": overall["naive_baseline"],
+            "note": "Estimated by the cost model — not a measured speedup.",
+        },
+        "equivalence": eng["equivalence"],
+        "benchmark": None,
+        "engine_plan": None,
+        # optional, additive fields
+        "transformations_rejected": eng["rejections"],
+        "rewrite_candidates": eng["candidates"],
+        "rewrite_timings_ms": eng["timings_ms"],
+        "rewrite_engine": "sql_rewrite",
+    }
+    try:
+        report["engine_plan"] = [s["detail"] for s in parse_explain_query_plan(adapter.explain_query(eng["sql"]))["steps"]]
+    except Exception:  # pragma: no cover
+        pass
+    if run_benchmark and original_benchmark and not original_benchmark.get("error"):
+        try:
+            report["benchmark"] = compare_benchmarks(original_benchmark, adapter.benchmark_query(eng["sql"]))
+        except Exception as e:  # pragma: no cover
+            report["benchmark"] = {"error": str(e)}
+    return report
+
+
 def build_optimized_query(
     adapter: DatabaseAdapter, parsed, order, schema, logical: dict,
-    original_benchmark: Optional[dict], run_benchmark: bool,
+    original_benchmark: Optional[dict], run_benchmark: bool, stats=None,
 ) -> dict:
-    """Reconstruct, verify and (optionally) measure an optimized version of the query."""
+    """Reconstruct, verify and (optionally) measure an optimized version of the query.
+
+    First the SQL-to-SQL rewrite engine (subqueries, joins, predicates, DISTINCT); if it
+    produces no verified rewrite, the cost-based join-order rewrite.
+    """
     cfg = get_settings()
+    eng = None
+    if stats is not None:
+        try:
+            eng = rewrite_sql(adapter, parsed.sql, schema, stats, cfg)
+        except Exception as e:  # pragma: no cover - never let the engine break the analysis
+            eng = {"status": "error", "rejections": [{"name": "Rewrite engine", "reason": str(e)}],
+                   "candidates": [], "timings_ms": {}}
+        if eng["status"] == "rewritten":
+            return _engine_report(adapter, parsed, eng, logical, original_benchmark, run_benchmark)
+    engine_reasons = [f"{r['name']}: {r['reason']}" for r in (eng or {}).get("rejections", [])]
+    report = _join_order_report(adapter, parsed, order, schema, logical, original_benchmark, run_benchmark, cfg)
+    if eng is not None:
+        report["reasons"] = list(dict.fromkeys(report["reasons"] + engine_reasons))
+        report["transformations_rejected"] = eng.get("rejections", [])
+        report["rewrite_candidates"] = eng.get("candidates", [])
+        report["rewrite_timings_ms"] = eng.get("timings_ms", {})
+        if eng["status"] == "rejected" and report["status"] in ("unsupported", "no_change"):
+            report["status"] = "rejected"
+            report["rejected_sql"] = eng.get("rejected_sql")
+    return report
+
+
+def _join_order_report(adapter, parsed, order, schema, logical, original_benchmark, run_benchmark, cfg) -> dict:
     overall = logical["overall"]
     estimated = {
         "before_cost": overall["before_cost"],
@@ -152,7 +222,7 @@ def optimize_query(
     try:
         optimized_query = build_optimized_query(
             adapter, parsed, optimization.selected.join_order, schema, logical,
-            benchmark, run_benchmark,
+            benchmark, run_benchmark, stats,
         )
     except Exception as e:  # pragma: no cover
         optimized_query = {"status": "error", "reasons": [str(e)], "sql": None, "changes": []}
