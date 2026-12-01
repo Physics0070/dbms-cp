@@ -2,6 +2,9 @@
 
 **Write smarter queries. Understand every execution.**
 
+**Live demo: https://querypilot-ai-b1k0.onrender.com** (free tier: the first request after idle takes about a minute)
+| [Course project report](QueryPilot_AI_Project_Report.docx) | [Source](https://github.com/Physics0070/dbms-cp)
+
 A SQL query optimizer and performance workbench for any SQLite database. Paste a query
 and it shows how a cost-based optimizer would execute it, compares the alternatives,
 **rewrites the SQL itself** (subquery decorrelation, semi-/anti-joins, join and DISTINCT
@@ -57,7 +60,8 @@ when forced on SQLite. The UI therefore leads with the measurement:
 - "Faster" or "slower" is only claimed when the measured ranges don't overlap (in the app), or
   when a bootstrap 95% confidence interval excludes "no change" (in the benchmark framework).
 - Rewrites that benchmarks showed to lose (IN → EXISTS, NOT IN → anti-join) are off by default.
-- If the query is already optimal, it says so.
+- If the query is already optimal, it says so. A rewrite that was *skipped* (for example `LIMIT` without
+  `ORDER BY`, or `RANDOM()` in the query) is reported as skipped for semantic safety, never as optimal.
 - The estimated gain is measured against **your query as written**, not a strawman.
 
 ## Screenshots
@@ -141,13 +145,43 @@ Set in `backend/.env` (see `.env.example`). Highlights:
 | `REWRITE_IN_TO_EXISTS` / `REWRITE_NOT_IN_ANTI_JOIN` | `false` | Rewrites that benchmarks showed to lose |
 | cost-model constants | see `.env.example` | I/O, CPU, rows-per-page and fallback selectivities |
 
+## Query shapes and verdicts
+
+- **Comma joins and `JOIN ... ON` are the same query**: a `WHERE a.id = b.id` between two tables is
+  attached to the join that connects them, so both forms get the same estimate and plan.
+- **CTEs and FROM subqueries** (including chained CTEs, window functions and `UNION` bodies) are analysed as
+  *virtual relations*: row counts and column statistics are estimated from the definition, and the cost of
+  building them is charged. Recursive CTEs are estimated from the anchor part and flagged.
+- **Every analysis ends in one verdict**: rewrite measured faster, original measured faster, no clear
+  difference, original has the lowest estimated cost, rewrite skipped for semantic safety, unsupported
+  feature, equivalence check failed or not verified, benchmark unavailable, optimization failed.
+- **Equivalence** compares rows as a multiset (duplicates and NULLs counted) and, under `ORDER BY`, the sort-key
+  order (ties may differ, as SQL allows). `LIMIT` with `ORDER BY` is allowed and must return identical rows.
+- **Benchmarks** are interleaved and randomized, report median / mean / min / max / std dev / p95, state the
+  cache condition, and give break-even executions only when the rewrite is measurably faster.
+
+Details: [REWRITE_ENGINE.md](REWRITE_ENGINE.md), [LIMITATIONS.md](LIMITATIONS.md).
+
+## Deployment
+
+The repository root has a `Dockerfile` (builds the frontend, serves it from the API on one port, seeded demo
+database inside, non-root, read-only SQL). The live demo above runs it as a Render Docker web service,
+auto-deployed from `main`. To run it yourself:
+
+```bash
+docker build -t querypilot . && docker run -p 8000:8000 querypilot
+```
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for the one-worker requirement, sessions, proxies and rate limiting.
+
 ## Tests
 
 ```bash
 cd backend && pytest -q
 ```
 
-319 tests (25 more run only against live MySQL/PostgreSQL). They cover parsing and semantic
+368 backend tests (25 more run only against live MySQL/PostgreSQL) and 17 Playwright end-to-end tests
+(`cd frontend && npm run test:e2e`), including stale-result and out-of-order-response protection. They cover parsing and semantic
 checks, safety, schema discovery, statistics and histograms, selectivity and cardinality (checked
 against actual row counts), cost, join ordering, plans, every rewrite rule (applied and rejected),
 equivalence verification on adversarial data (including a deliberately wrong rewrite it must
@@ -170,6 +204,7 @@ determinism across hash seeds, and awkward identifiers — on more than one sche
 | [API.md](API.md) | HTTP endpoints |
 | [DEMO.md](DEMO.md) | Demo data and sample queries |
 | [LIMITATIONS.md](LIMITATIONS.md) | What it does not do |
+| [QueryPilot_AI_Project_Report.docx](QueryPilot_AI_Project_Report.docx) | Course project report |
 
 ## License
 
