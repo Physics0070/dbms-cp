@@ -6,13 +6,18 @@
 - No persistent catalog statistics like PostgreSQL's `pg_statistic`/ANALYZE. We compute
   statistics on demand with SQL aggregates and cache them briefly. This is accurate but
   costs a scan the first time.
-- Histograms are single-column most-common-values only — no equi-height/quantile
-  histograms and no multi-column or cross-column correlation statistics.
+- Histograms are single-column: most-common-values for equality, equi-depth (NTILE, built on
+  first use per column) for ranges. No multi-column or cross-column correlation statistics.
 
 **Selectivity & cardinality**
 - Predicates are assumed independent (`AND`/`OR`), which over/under-estimates for
-  correlated columns.
-- Range selectivity assumes a uniform distribution between min and max.
+  correlated columns. The same holds across tables: `orders WHERE customer_id IN (customers
+  in one country)` assumes that country's customers order like everyone else (demo DB:
+  estimated 164, actual 62).
+- Range selectivity is uniform *inside* a histogram bucket; text ranges take half a bucket.
+- `HAVING` and other unmodelled predicates use a configured default selectivity.
+- Semi-/anti-join estimates assume containment of join-key value sets; only the first
+  equality correlation of a correlated subquery is used.
 - `LIKE` and any predicate we cannot model precisely fall back to a configured default.
 
 **Cost model**
@@ -22,15 +27,21 @@
   not modelled.
 
 **Plan space**
-- Join enumeration considers **left-deep** trees (exhaustive for small queries, System-R
-  DP for larger). Bushy plans are not enumerated.
-- No subquery/CTE flattening, no semi/anti-join strategies, no window-function planning.
+- Join enumeration considers **left-deep** trees of the join graph (all of them for small
+  queries, System-R DP for larger). Bushy plans and cross-product orders of a connected graph
+  are not enumerated; queries with an outer join keep their written order.
+- Subqueries are *estimated* as semi-/anti-joins but never unnested or rewritten; derived
+  tables in FROM, CTE flattening and window functions are not planned.
+- The physical operators are a cost simulation. The connected engine executes the query with
+  its own planner; the plan shown is what the cost model would pick, compared with the engine's
+  `EXPLAIN` where available.
 - Aggregate is costed as hash aggregation only; no sort-based grouping variants.
 
 **SQL coverage**
-- Supported: `SELECT`, `FROM`, `INNER`/`LEFT` joins, `WHERE`, `GROUP BY`, aggregates,
-  `ORDER BY`, aliases, basic expressions. Subqueries, `HAVING`, `UNION`, window
-  functions and `LIMIT`-aware costing are out of scope for the core.
+- Modelled: `SELECT [DISTINCT]`, `FROM`, `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `WHERE`
+  (including `[NOT] IN (subquery)` and `[NOT] EXISTS`), `GROUP BY` (columns, aliases, ordinals),
+  aggregates, `HAVING` (default selectivity), `ORDER BY`, `LIMIT/OFFSET`. `UNION`, window
+  functions, scalar subqueries in the select list and derived tables are not modelled.
 
 **SQLite specifics**
 - SQLite has no `EXPLAIN ANALYZE`; runtime is measured by application-level benchmarking,
@@ -46,8 +57,8 @@
 
 - **No authentication** on any endpoint. Uploads are accepted from anyone who can reach the
   server; set `ALLOW_PATH_CONNECT=false` and put it behind your own access control if exposed.
-- Only SQLite is supported: no PostgreSQL/MySQL/DuckDB adapters, no remote connections (so no
-  SSRF controls exist), and no hosted-deployment hardening.
+- SQLite, DuckDB, PostgreSQL and MySQL adapters exist (see [DATABASES.md](DATABASES.md)), but
+  join-order rewriting is offered only for SQLite: other engines choose their own join order.
 - No saved-investigation/regression lab, plan-vs-plan diff, or workload CSV import in the
   committed feature set (see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)).
 - Upload validation (header, `quick_check`, read-only open) is not a defence against every
@@ -68,5 +79,5 @@ here as future directions:
 - Automatic (unattended) index creation and tuning
 - PDF / scheduled reporting
 - Multi-database (cross-engine) optimization
-- Bushy join plans, subquery/CTE optimization, window-function planning
-- Equi-height & multi-column histograms, correlation statistics
+- Bushy join plans, subquery unnesting / CTE optimization, window-function planning
+- Multi-column histograms, correlation statistics

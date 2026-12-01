@@ -20,12 +20,14 @@ from .relational_algebra import (
     ColumnRef,
     Comparison,
     Join,
+    Limit,
     Predicate,
     Projection,
     RANode,
     Scan,
     Selection,
     Sort,
+    UnknownPredicate,
     combine_conjuncts,
     flatten_conjuncts,
 )
@@ -36,7 +38,11 @@ from .statistics import StatisticsProvider
 # RA rewrites (pure tree -> tree)
 # ---------------------------------------------------------------------------
 def predicate_pushdown(tree: RANode, parsed: ParsedQuery) -> RANode:
-    """Push each single-table WHERE conjunct down to just above its Scan."""
+    """Push each single-table WHERE conjunct down to just above its Scan.
+
+    A conjunct on the NULL-supplying side of an outer join stays where it is: below the
+    join it would filter before NULL extension and change the result.
+    """
     t = tree.copy()
 
     def rewrite(node: RANode) -> RANode:
@@ -46,7 +52,7 @@ def predicate_pushdown(tree: RANode, parsed: ParsedQuery) -> RANode:
             pushable, residual = [], []
             for p in conjuncts:
                 tset = p.tables()
-                if len(tset) == 1:
+                if len(tset) == 1 and not (tset & parsed.nullable_aliases):
                     pushable.append((next(iter(tset)), p))
                 else:
                     residual.append(p)
@@ -119,15 +125,8 @@ def _needed_columns(parsed: ParsedQuery, schema: dict[str, TableSchema]) -> dict
 
 def build_optimized_logical(parsed: ParsedQuery, order: list[str], schema: dict[str, TableSchema]) -> RANode:
     """Rebuild the logical tree in the chosen join order with pushdowns applied."""
-    # local predicates by alias
-    per_alias: dict[str, list[Predicate]] = {a: [] for a in parsed.alias_to_table}
-    global_preds: list[Predicate] = []
-    for p in parsed.base_predicates():
-        tset = p.tables()
-        if len(tset) == 1 and next(iter(tset)) in per_alias:
-            per_alias[next(iter(tset))].append(p)
-        else:
-            global_preds.append(p)
+    # local predicates by alias (same split the planner uses: outer joins respected)
+    per_alias, global_preds = parsed.split_predicates()
 
     needed = _needed_columns(parsed, schema)
 
@@ -146,7 +145,7 @@ def build_optimized_logical(parsed: ParsedQuery, order: list[str], schema: dict[
     built = {order[0]}
     for alias in order[1:]:
         cond = _find_join_cond(parsed, built, alias)
-        current = Join(current, leaf(alias), cond, "INNER")
+        current = Join(current, leaf(alias), cond, parsed.join_types.get(alias, "INNER"))
         built.add(alias)
 
     combined_global = combine_conjuncts(global_preds)
@@ -154,9 +153,13 @@ def build_optimized_logical(parsed: ParsedQuery, order: list[str], schema: dict[
         current = Selection(combined_global, current)
     if parsed.group_by or parsed.aggregates:
         current = Aggregate(parsed.group_by, parsed.aggregates, current)
-    current = Projection(parsed.projections, current, is_star=parsed.is_star)
+    if parsed.having:
+        current = Selection(UnknownPredicate(parsed.having), current)
+    current = Projection(parsed.projections, current, is_star=parsed.is_star, distinct=parsed.distinct)
     if parsed.order_by:
         current = Sort(parsed.order_by, current)
+    if parsed.limit is not None or parsed.offset:
+        current = Limit(parsed.limit, parsed.offset, current)
     return current
 
 
@@ -204,11 +207,13 @@ class TransformationResult:
 
 
 class LogicalOptimizer:
-    def __init__(self, parsed: ParsedQuery, stats: StatisticsProvider, schema: dict[str, TableSchema]):
+    def __init__(self, parsed: ParsedQuery, stats: StatisticsProvider, schema: dict[str, TableSchema],
+                 optimization=None):
         self.parsed = parsed
         self.stats = stats
         self.schema = schema
         self.cfg = get_settings()
+        self.optimization = optimization   # reuse the caller's join search instead of repeating it
 
     def run(self) -> dict:
         parsed, stats, schema = self.parsed, self.stats, self.schema
@@ -221,12 +226,15 @@ class LogicalOptimizer:
         pushed = PhysicalPlanner(parsed, stats, schema, self.cfg, pushdown=True)
         pushed_written = pushed.finalize(pushed.build_left_deep(written_order))
 
-        jo = JoinOptimizer(pushed)
-        opt = jo.optimize()
+        opt = self.optimization or JoinOptimizer(pushed).optimize()
         best_plan = opt.selected.plan
         best_order = opt.selected.join_order
 
         transformations: list[TransformationResult] = []
+        on_ids = {id(p) for p in parsed.on_local}
+        per_alias, above = parsed.split_predicates()
+        pushed_where = [p for ps in per_alias.values() for p in ps if id(p) not in on_ids]
+        kept_above = [p for p in above if len(p.tables()) == 1]
 
         # 1) Predicate pushdown: naive (filter on top) vs pushed (filter at scans)
         transformations.append(TransformationResult(
@@ -235,9 +243,8 @@ class LogicalOptimizer:
             "process fewer rows.",
             naive_plan.cumulative_cost, pushed_written.cumulative_cost,
             naive_plan.rows, pushed_written.rows,
-            {"pushed_predicates": [
-                str(p) for p in parsed.base_predicates() if len(p.tables()) == 1
-            ]},
+            {"pushed_predicates": [str(p) for p in pushed_where],
+             **({"kept_above_outer_join": [str(p) for p in kept_above]} if kept_above else {})},
         ))
 
         # 2) Join reordering: written order vs cost-based best order
@@ -247,7 +254,9 @@ class LogicalOptimizer:
             pushed_written.cumulative_cost, best_plan.cumulative_cost,
             pushed_written.rows, best_plan.rows,
             {"written_order": written_order, "chosen_order": best_order,
-             "orders_considered": opt.join_orders_considered},
+             "orders_considered": opt.join_orders_considered,
+             **({"reordering_disabled": "the query has an outer join; the written order is kept"}
+                if parsed.has_outer_join else {})},
         ))
 
         # 3) Projection pushdown: column-narrowing (structural)

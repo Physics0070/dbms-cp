@@ -41,12 +41,14 @@ class OptimizationResult:
     join_orders_considered: int
     reason: str
     relations: list[str] = field(default_factory=list)
+    search_space: dict = field(default_factory=dict)   # what was enumerated, pruned and returned
 
     def to_dict(self) -> dict:
         return {
             "method": self.method,
             "join_orders_considered": self.join_orders_considered,
             "relations": self.relations,
+            "search_space": self.search_space,
             "selected_plan_id": self.selected.plan.id,
             "selected_total_cost": round(self.selected.plan.cumulative_cost, 4),
             "reason": self.reason,
@@ -81,6 +83,8 @@ class JoinOptimizer:
         n = len(self.aliases)
         if n <= 1:
             return self._single_relation_result()
+        if self.planner.parsed.has_outer_join:
+            return self._written_order()
         if n <= cfg.exhaustive_join_threshold:
             return self._exhaustive(max_candidates)
         return self._dynamic_programming()
@@ -98,6 +102,21 @@ class JoinOptimizer:
         return OptimizationResult(
             selected, candidates, "single-relation access-path selection",
             len(candidates), reason, self.aliases,
+        )
+
+    def _written_order(self) -> OptimizationResult:
+        """Outer joins are not freely reorderable: keep the order the query was written in."""
+        order = list(self.aliases)
+        final = self.planner.finalize(self.planner.build_left_deep(order))
+        selected = CandidatePlan(final, order)
+        return OptimizationResult(
+            selected, [selected], "written join order (query has an outer join)", 1,
+            self._reason(selected, [selected]) + " Outer joins are kept in the written order: "
+            "reordering them can change which rows are NULL-extended; only access paths and "
+            "join methods were chosen.",
+            self.aliases,
+            {"strategy": "fixed written order", "orders_enumerated": 1, "candidates_returned": 1,
+             "pruned": ["join reordering disabled: the query contains an outer join"]},
         )
 
     def _iter_connected_orders(self) -> Iterator[list[str]]:
@@ -134,9 +153,21 @@ class JoinOptimizer:
         trimmed = candidates[:max_candidates]
         selected = candidates[0]
         reason = self._reason(selected, candidates)
+        connected = any(self.adj[a] for a in self.aliases)
+        pruned = ["bushy join trees are not enumerated (left-deep only)"]
+        if connected:
+            pruned.insert(0, "orders that need a cross product are skipped while a connected "
+                             "relation is available")
+        if len(candidates) > len(trimmed):
+            pruned.append(f"only the {len(trimmed)} cheapest of {len(candidates)} plans are returned "
+                          f"(MAX_CANDIDATES={max_candidates}); all were costed")
         return OptimizationResult(
-            selected, trimmed, "exhaustive left-deep enumeration",
+            selected, trimmed, "left-deep enumeration of connected join orders" if connected
+            else "left-deep enumeration (no join predicates: cross products)",
             considered, reason, self.aliases,
+            {"strategy": "enumerate every left-deep order of the join graph",
+             "orders_enumerated": considered, "candidates_returned": len(trimmed),
+             "candidates_capped": len(candidates) > len(trimmed), "pruned": pruned},
         )
 
     def _dynamic_programming(self) -> OptimizationResult:
@@ -183,6 +214,11 @@ class JoinOptimizer:
         return OptimizationResult(
             selected, [selected], "System-R dynamic programming (left-deep)",
             states, reason, self.aliases,
+            {"strategy": "dynamic programming over relation subsets, best plan per subset",
+             "orders_enumerated": states, "candidates_returned": 1,
+             "pruned": ["only the cheapest plan per relation subset is kept (no interesting orders)",
+                        "bushy join trees are not enumerated (left-deep only)",
+                        "subsets reachable only through a cross product are skipped when possible"]},
         )
 
     def _reason(self, selected: CandidatePlan, candidates: list[CandidatePlan]) -> str:

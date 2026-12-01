@@ -12,6 +12,7 @@ from typing import Optional
 
 from ..config import Settings, get_settings
 from ..database.adapter import Index, TableSchema
+from .cardinality import cardenas, distinct_rows, outer_join_rows
 from .cost_model import CostBreakdown, CostModel
 from .parser import ParsedQuery
 from .relational_algebra import (
@@ -20,6 +21,7 @@ from .relational_algebra import (
     Comparison,
     InList,
     Predicate,
+    UnknownPredicate,
 )
 from .selectivity import SelectivityEstimator
 from .statistics import StatisticsProvider
@@ -125,20 +127,19 @@ class PhysicalPlanner:
         self.pushdown = pushdown
         self.relations: dict[str, RelationInfo] = {}
         self.global_preds: list[Predicate] = []
+        self._paths: dict[str, list[PhysicalPlan]] = {}
         self._prepare()
 
     def _prepare(self) -> None:
-        per_alias: dict[str, list[Predicate]] = {a: [] for a in self.parsed.alias_to_table}
-        for p in self.parsed.base_predicates():
-            if not self.pushdown:
-                # No predicate pushdown: every filter is applied above the joins.
-                self.global_preds.append(p)
-                continue
-            tset = p.tables()
-            if len(tset) == 1 and next(iter(tset)) in per_alias:
-                per_alias[next(iter(tset))].append(p)
-            else:
-                self.global_preds.append(p)
+        # One shared split: WHERE filters on the NULL-supplying side of an outer join stay above it.
+        per_alias, self.global_preds = self.parsed.split_predicates()
+        if not self.pushdown:
+            # No predicate pushdown: every WHERE filter is applied above the joins
+            # (ON filters stay with their join: moving them would change the result).
+            on_ids = {id(p) for p in self.parsed.on_local}
+            for a, preds in per_alias.items():
+                self.global_preds.extend(p for p in preds if id(p) not in on_ids)
+                per_alias[a] = [p for p in preds if id(p) in on_ids]
 
         for alias, real in self.parsed.alias_to_table.items():
             ts = self.schema[real]
@@ -154,6 +155,12 @@ class PhysicalPlanner:
 
     # -- access paths --------------------------------------------------------
     def access_paths(self, alias: str) -> list[PhysicalPlan]:
+        # memoised: every candidate join order asks for the same relations again
+        if alias not in self._paths:
+            self._paths[alias] = self._access_paths(alias)
+        return self._paths[alias]
+
+    def _access_paths(self, alias: str) -> list[PhysicalPlan]:
         info = self.relations[alias]
         out: list[PhysicalPlan] = []
         final_rows = info.row_count * info.local_selectivity
@@ -234,6 +241,13 @@ class PhysicalPlanner:
         cs = self.stats.resolve(col.table, col.column, self.parsed.alias_to_table)
         return cs.distinct_count if cs else 1
 
+    def _key_distinct(self, col: ColumnRef, rows: float) -> Optional[float]:
+        cs = self.stats.resolve(col.table, col.column, self.parsed.alias_to_table)
+        if not cs or not cs.distinct_count:
+            return None
+        base = self.relations[col.table].row_count
+        return cardenas(cs.distinct_count, min(rows, base), base)
+
     def _index_on(self, alias: str, column: str) -> Optional[Index]:
         info = self.relations[alias]
         for idx in info.schema.indexes:
@@ -247,13 +261,23 @@ class PhysicalPlanner:
         jc = self._join_predicate(left_rels, right_alias)
 
         # output cardinality (System-R for equi-joins)
+        d_l = d_r = None
         if jc is not None and jc.op == "=" and isinstance(jc.right, ColumnRef):
             d = max(self._distinct(jc.left), self._distinct(jc.right), 1)
             out_rows = left.rows * right.rows / d
             join_sel_note = f"1/max(distinct)=1/{d}"
+            d_l, d_r = self._key_distinct(jc.left, left.rows), self._key_distinct(jc.right, right.rows)
         else:
             out_rows = left.rows * right.rows * (1.0 if jc is None else self.cfg.default_join_selectivity)
             join_sel_note = "cross product" if jc is None else "non-equi default"
+        join_type = self.parsed.join_types.get(right_alias, "INNER")
+        if join_type in ("LEFT", "RIGHT", "FULL"):
+            out_rows, null_l, null_r, _ = outer_join_rows(join_type, left.rows, right.rows, out_rows, d_l, d_r)
+            for a in left_rels if null_l else ():
+                self.sel.null_extended[a] = null_l
+            if null_r:
+                self.sel.null_extended[right_alias] = null_r
+            join_sel_note += f"; {join_type} OUTER adds NULL-extended rows"
 
         candidates: list[PhysicalPlan] = []
         cond_text = str(jc) if jc else "cross join"
@@ -309,6 +333,7 @@ class PhysicalPlanner:
         return candidates[0]
 
     def build_left_deep(self, order: list[str]) -> PhysicalPlan:
+        self.sel.null_extended = {}      # outer-join NULL extension depends on this order's joins
         current = self.best_access_path(order[0])
         for alias in order[1:]:
             current = self.join(current, alias)
@@ -330,12 +355,22 @@ class PhysicalPlanner:
             )
         # aggregate
         if self.parsed.group_by or self.parsed.aggregates:
-            groups = self._group_count(plan.rows)
+            groups, gdetail = self._group_count(plan.rows)
             acost = self.cost.aggregate(plan.rows, groups)
+            meta = {"group_by": self.parsed.group_by, "aggregates": self.parsed.aggregates}
+            if "low_confidence" in gdetail:
+                meta["low_confidence"] = gdetail["low_confidence"]
             plan = PhysicalPlan(
                 "Aggregate", [plan], groups, acost, plan.cumulative_cost + acost.total,
-                f"Group {plan.rows} rows into ~{groups} group(s).",
-                {"group_by": self.parsed.group_by, "aggregates": self.parsed.aggregates},
+                f"Group {plan.rows} rows into ~{groups} group(s).", meta,
+            )
+        if self.parsed.having:
+            hsel = self.sel.estimate(UnknownPredicate(self.parsed.having)).selectivity
+            hcost = self.cost.filter(plan.rows)
+            plan = PhysicalPlan(
+                "Filter", [plan], plan.rows * hsel, hcost, plan.cumulative_cost + hcost.total,
+                "Apply the HAVING condition to the groups (default selectivity: not modelled).",
+                {"predicates": [self.parsed.having]},
             )
         # projection
         pcost = self.cost.projection(plan.rows)
@@ -344,6 +379,18 @@ class PhysicalPlanner:
             "Project the requested output columns.",
             {"columns": self.parsed.projections, "is_star": self.parsed.is_star},
         )
+        if self.parsed.distinct:
+            if self.parsed.is_star:
+                out, ddetail = plan.rows, {}
+            else:
+                out, ddetail = distinct_rows(self.stats, self.parsed.alias_to_table,
+                                             self.parsed.projections, plan.rows, self.cfg)
+            dcost = self.cost.aggregate(plan.rows, out)
+            plan = PhysicalPlan(
+                "Distinct", [plan], out, dcost, plan.cumulative_cost + dcost.total,
+                f"Remove duplicate output rows (~{out} distinct).",
+                {k: v for k, v in ddetail.items() if k == "low_confidence"},
+            )
         # sort
         if self.parsed.order_by:
             scost = self.cost.sort(plan.rows)
@@ -352,16 +399,19 @@ class PhysicalPlanner:
                 f"Sort output on {self.parsed.order_by}.",
                 {"keys": self.parsed.order_by},
             )
+        if self.parsed.limit is not None or self.parsed.offset:
+            out = max(0, plan.rows - self.parsed.offset)
+            if self.parsed.limit is not None:
+                out = min(out, self.parsed.limit)
+            lcost = self.cost.output(out)
+            plan = PhysicalPlan(
+                "Limit", [plan], out, lcost, plan.cumulative_cost + lcost.total,
+                f"Return at most {self.parsed.limit} row(s) after skipping {self.parsed.offset}.",
+                {"limit": self.parsed.limit, "offset": self.parsed.offset},
+            )
         return plan
 
-    def _group_count(self, input_rows: int) -> int:
+    def _group_count(self, input_rows: int) -> tuple[int, dict]:
         if not self.parsed.group_by:
-            return 1
-        product = 1
-        for g in self.parsed.group_by:
-            alias, _, col = g.partition(".")
-            if not col:
-                alias, col = None, alias
-            cs = self.stats.resolve(alias, col, self.parsed.alias_to_table)
-            product *= max(1, cs.distinct_count if cs else 1)
-        return min(product, input_rows) if input_rows else product
+            return 1, {}
+        return distinct_rows(self.stats, self.parsed.alias_to_table, self.parsed.group_by, input_rows, self.cfg)

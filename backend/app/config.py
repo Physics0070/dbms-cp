@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     default_eq_selectivity: float = 0.1
     default_range_selectivity: float = 0.3333
     default_join_selectivity: float = 0.1
+    # Distinct-value count assumed when a GROUP BY / DISTINCT key has no statistics
+    # (expressions, unknown columns). Flagged as low confidence wherever it is used.
+    default_unknown_ndv: int = 200
+    histogram_buckets: int = 50          # equi-depth buckets for range-predicate selectivity
 
     # --- Statistics collection ----------------------------------------------
     mcv_limit: int = 10                  # most-common-values kept per column

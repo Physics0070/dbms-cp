@@ -104,7 +104,9 @@ def _storage_estimate(ts, columns: list[str], rows: int) -> dict:
 
 
 class IndexAdvisor:
-    def __init__(self, parsed: ParsedQuery, stats: StatisticsProvider, schema: dict[str, TableSchema]):
+    def __init__(self, parsed: ParsedQuery, stats: StatisticsProvider, schema: dict[str, TableSchema],
+                 baseline_cost: Optional[float] = None):
+        self._baseline = baseline_cost      # cost of the already-selected plan, when the caller has it
         self.parsed = parsed
         self.stats = stats
         self.schema = schema
@@ -126,8 +128,10 @@ class IndexAdvisor:
         return a
 
     def _baseline_cost(self) -> float:
-        planner = PhysicalPlanner(self.parsed, self.stats, self.schema, self.cfg)
-        return JoinOptimizer(planner).optimize().selected.plan.cumulative_cost
+        if self._baseline is None:
+            planner = PhysicalPlanner(self.parsed, self.stats, self.schema, self.cfg)
+            self._baseline = JoinOptimizer(planner).optimize().selected.plan.cumulative_cost
+        return self._baseline
 
     def _cost_with_index(self, real_table: str, columns: list[str]) -> tuple[float, str]:
         schema_copy = {k: copy.deepcopy(v) for k, v in self.schema.items()}

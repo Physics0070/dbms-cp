@@ -101,6 +101,21 @@ For an equi-join `A.a = B.b`:
 |A ⋈ B| = |A| * |B| / max(distinct(a), distinct(b))
 ```
 For a non-equi join, `DEFAULT_JOIN_SELECTIVITY` is used; a cross join uses selectivity 1.
+For `LEFT`/`RIGHT`/`FULL` joins the NULL-extended rows of the preserved side(s) are added
+(see [STATISTICS.md](STATISTICS.md)).
+
+## Top operators
+
+| Operator | Self cost | Output rows |
+|---|---|---|
+| Filter (residual / HAVING) | `filter(input)` | `input · selectivity` (HAVING: configured default) |
+| Aggregate | `aggregate(input, groups)` | estimated groups |
+| Distinct | `aggregate(input, distinct)` (hash-based) | estimated distinct rows |
+| Sort | `sort(input)` | input |
+| Limit | `output(rows)` | `min(limit, input - offset)` |
+
+The cost model does not stop early under LIMIT: the operators below it are costed for
+their full input.
 
 ## Why these shapes?
 

@@ -21,6 +21,7 @@ from .relational_algebra import (
     InList,
     Join,
     Like,
+    Limit,
     Literal,
     NullCheck,
     Operand,
@@ -31,6 +32,7 @@ from .relational_algebra import (
     Scan,
     Selection,
     Sort,
+    SubqueryPredicate,
     TruePredicate,
     UnknownPredicate,
     combine_conjuncts,
@@ -49,6 +51,10 @@ _OP_MAP = {
 _AGG_FUNCS = (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max)
 
 
+class SemanticError(ValueError):
+    """Syntactically valid SQL that cannot be resolved against the schema."""
+
+
 @dataclass
 class ParsedQuery:
     sql: str
@@ -62,6 +68,39 @@ class ParsedQuery:
     group_by: list[str]
     aggregates: list[str]
     order_by: list[str]
+    distinct: bool = False
+    limit: Optional[int] = None
+    offset: int = 0
+    having: Optional[str] = None
+    unresolved_keys: list = field(default_factory=list)   # GROUP BY keys that are expressions
+    nullable_aliases: set = field(default_factory=set)    # null-supplying side of a remaining outer join
+    simplified_outer_joins: list = field(default_factory=list)  # LEFT joins made INNER by a null-rejecting WHERE
+    on_local: list = field(default_factory=list)          # single-table ON filters applicable at a scan
+    join_types: dict = field(default_factory=dict)        # joined alias -> INNER/LEFT/RIGHT/FULL/CROSS (after simplification)
+
+    @property
+    def has_outer_join(self) -> bool:
+        return bool(self.nullable_aliases)
+
+    def split_predicates(self) -> tuple[dict, list]:
+        """(per-alias pushable filters, filters that must stay above the joins).
+
+        A WHERE filter on the null-supplying side of an outer join is never pushed below it:
+        doing so would change which rows are null-extended. Single source of truth for the
+        planner and the logical analysis.
+        """
+        per_alias: dict[str, list] = {a: [] for a in self.alias_to_table}
+        above: list = []
+        for p in self.base_predicates():
+            t = p.tables()
+            a = next(iter(t)) if len(t) == 1 else None
+            if a in per_alias and a not in self.nullable_aliases:
+                per_alias[a].append(p)
+            else:
+                above.append(p)
+        for p in self.on_local:
+            per_alias[next(iter(p.tables()))].append(p)
+        return per_alias, above
 
     def base_predicates(self) -> list[Predicate]:
         """Single-table WHERE conjuncts (i.e. not join predicates)."""
@@ -77,6 +116,11 @@ class QueryContext:
     def __init__(self, schema: dict[str, TableSchema]):
         self.schema = schema
         self.alias_to_table: dict[str, str] = {}
+        self.select_aliases: dict[str, exp.Expression] = {}   # output alias -> its expression
+
+    def owners(self, name: str) -> list[str]:
+        return [a for a, real in self.alias_to_table.items()
+                if (ts := self.schema.get(real)) and ts.column(name) is not None]
 
     def register(self, real_table: str, alias: Optional[str]) -> str:
         alias = alias or real_table
@@ -92,13 +136,19 @@ class QueryContext:
             for alias, real in self.alias_to_table.items():
                 if real.lower() == qualifier.lower():
                     return ColumnRef(table=alias, column=name)
-            return ColumnRef(table=qualifier, column=name)
-        # unqualified — find which registered table owns this column
-        for alias, real in self.alias_to_table.items():
-            ts = self.schema.get(real)
-            if ts and ts.column(name) is not None:
-                return ColumnRef(table=alias, column=name)
-        return ColumnRef(table=None, column=name)
+            raise SemanticError(f"Unknown table or alias '{qualifier}' in column '{qualifier}.{name}'.")
+        # unqualified: exactly one table in scope must own it (the engine would reject otherwise)
+        owners = self.owners(name)
+        if len(owners) == 1:
+            return ColumnRef(table=owners[0], column=name)
+        if len(owners) > 1:
+            raise SemanticError(f"Ambiguous column '{name}': it exists in {', '.join(owners)}. Qualify it.")
+        target = self.select_aliases.get(name.lower())
+        if isinstance(target, exp.Column):   # output alias of a plain column
+            return self.resolve_column(target.name, target.table or None)
+        if target is not None:               # output alias of an expression: opaque
+            return ColumnRef(table=None, column=name)
+        raise SemanticError(f"Unknown column '{name}': no table in the query has it.")
 
     def real_table(self, alias: str) -> Optional[str]:
         return self.alias_to_table.get(alias)
@@ -137,6 +187,10 @@ def parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str]
             join_type = _join_type(side, kind)
             join_nodes.append((real, alias, j.args.get("on"), join_type))
 
+    for e in select.expressions:
+        if isinstance(e, exp.Alias):
+            ctx.select_aliases[e.alias.lower()] = e.this
+
     # ---- WHERE predicate ----------------------------------------------------
     where_pred: Optional[Predicate] = None
     where_exp = select.args.get("where")
@@ -153,13 +207,37 @@ def parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str]
         node = Join(node, Scan(real, alias), None, "CROSS")
 
     join_conditions: list[Comparison] = []
+    on_local: list[Predicate] = []
+    nullable: set[str] = set()
+    simplified: list[str] = []
+    join_types: dict[str, str] = {}
+    where_conj = flatten_conjuncts(where_pred)
+    seen = [a for _, a in from_tables]
     for real, alias, on_exp, join_type in join_nodes:
         # In some sqlglot versions the ON condition is wrapped; unwrap if needed.
         if on_exp is not None and hasattr(exp, "On") and isinstance(on_exp, getattr(exp, "On")):
             on_exp = on_exp.this
         cond = _convert_predicate(on_exp, ctx) if on_exp is not None else None
-        if isinstance(cond, Comparison) and cond.is_join_predicate:
-            join_conditions.append(cond)
+        for c in flatten_conjuncts(cond):
+            t = c.tables()
+            if isinstance(c, Comparison) and c.is_join_predicate:
+                join_conditions.append(c)
+            elif t == {alias} or (join_type == "INNER" and len(t) == 1):
+                # ON filter on the joined side (or any side of an inner join) runs at the scan.
+                # On the preserved side of an outer join it only affects matching: not pushable.
+                on_local.append(c)
+        if join_type == "LEFT":
+            if any(_null_rejecting(c, {alias}) for c in where_conj):
+                join_type = "INNER"        # outer-join simplification: unmatched rows are filtered anyway
+                simplified.append(alias)
+            else:
+                nullable.add(alias)
+        elif join_type == "RIGHT":
+            nullable |= set(seen)
+        elif join_type == "FULL":
+            nullable |= set(seen) | {alias}
+        seen.append(alias)
+        join_types[alias] = join_type
         node = Join(node, Scan(real, alias), cond, join_type)
 
     # also collect join predicates that appear in WHERE (comma-join style)
@@ -172,29 +250,45 @@ def parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str]
 
     # ---- GROUP BY / aggregates ---------------------------------------------
     group_cols: list[str] = []
+    unresolved: list[str] = []
     group_exp = select.args.get("group")
     if group_exp is not None:
         for g in group_exp.expressions:
-            group_cols.append(_col_label(g, ctx))
+            label = _col_label(_resolve_output_ref(g, select), ctx)
+            group_cols.append(label)
+            alias_part, _, col_part = label.partition(".")
+            if alias_part not in ctx.alias_to_table or not col_part.isidentifier():
+                unresolved.append(label)
 
     aggregates = _collect_aggregates(select)
     if group_cols or aggregates:
         node = Aggregate(group_cols, aggregates, node)
 
+    having_exp = select.args.get("having")
+    having_text = having_exp.this.sql() if having_exp is not None else None
+    if having_text:
+        node = Selection(UnknownPredicate(having_text), node)
+
     # ---- Projection ---------------------------------------------------------
     proj_cols, is_star = _projection_columns(select, ctx)
-    node = Projection(proj_cols, node, is_star=is_star)
+    distinct = bool(select.args.get("distinct"))
+    node = Projection(proj_cols, node, is_star=is_star, distinct=distinct)
 
     # ---- ORDER BY -----------------------------------------------------------
     order_cols: list[str] = []
     order_exp = select.args.get("order")
     if order_exp is not None:
         for o in order_exp.expressions:
-            target = o.this
+            target = _resolve_output_ref(o.this, select)
             label = _col_label(target, ctx)
             direction = "DESC" if o.args.get("desc") else "ASC"
             order_cols.append(f"{label} {direction}")
         node = Sort(order_cols, node)
+
+    limit_v = _int_arg(select.args.get("limit"))
+    offset_v = _int_arg(select.args.get("offset")) or 0
+    if limit_v is not None or offset_v:
+        node = Limit(limit_v, offset_v, node)
 
     return ParsedQuery(
         sql=sql,
@@ -208,12 +302,64 @@ def parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str]
         group_by=group_cols,
         aggregates=aggregates,
         order_by=order_cols,
+        distinct=distinct,
+        limit=limit_v,
+        offset=offset_v,
+        having=having_text,
+        unresolved_keys=unresolved,
+        nullable_aliases=nullable,
+        simplified_outer_joins=simplified,
+        on_local=on_local,
+        join_types=join_types,
     )
 
 
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+def _null_rejecting(p: Predicate, aliases: set) -> bool:
+    """True when `p` can only be TRUE if some column of `aliases` is non-NULL."""
+    if isinstance(p, And):
+        return any(_null_rejecting(x, aliases) for x in p.parts)
+    if isinstance(p, Or):
+        return all(_null_rejecting(x, aliases) for x in p.parts)
+    if isinstance(p, Comparison):
+        return p.left.table in aliases or (isinstance(p.right, ColumnRef) and p.right.table in aliases)
+    if isinstance(p, (Between, InList, Like)):
+        return p.col.table in aliases
+    if isinstance(p, NullCheck):
+        return p.negated and p.col.table in aliases
+    if isinstance(p, SubqueryPredicate):
+        return p.kind == "in" and not p.negated and p.col is not None and p.col.table in aliases
+    return False
+
+
+def _int_arg(node) -> Optional[int]:
+    """Integer value of a LIMIT/OFFSET clause, or None when absent or not a literal."""
+    if node is None:
+        return None
+    val = node.args.get("expression") or node.this
+    try:
+        return int(val.this) if isinstance(val, exp.Literal) and not val.is_string else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_output_ref(e: exp.Expression, select: exp.Select) -> exp.Expression:
+    """GROUP BY / ORDER BY may name a select-list position (1-based) or an output alias."""
+    items = select.expressions
+    if isinstance(e, exp.Literal) and not e.is_string:
+        try:
+            i = int(e.this)
+        except ValueError:
+            return e
+        if 1 <= i <= len(items):
+            item = items[i - 1]
+            return item.this if isinstance(item, exp.Alias) else item
+        raise SemanticError(f"Position {i} is out of range: the select list has {len(items)} item(s).")
+    return e
+
+
 def _iter_from_tables(from_exp: exp.From):
     this = from_exp.this
     tables = []
@@ -291,8 +437,16 @@ def _convert_predicate(e: Optional[exp.Expression], ctx: QueryContext) -> Predic
             negated = isinstance(e.expression, exp.Not)
             return NullCheck(col, negated=negated)
         return UnknownPredicate(e.sql())
+    if isinstance(e, exp.Exists):
+        return _subquery_predicate("exists", False, None, e.this, ctx)
+    if isinstance(e, exp.In) and e.args.get("query") is not None:
+        return _subquery_predicate("in", False, e.this, e.args["query"], ctx)
     if isinstance(e, exp.Not):
-        inner = e.this
+        inner = e.this.this if isinstance(e.this, exp.Paren) else e.this
+        if isinstance(inner, exp.Exists):
+            return _subquery_predicate("exists", True, None, inner.this, ctx)
+        if isinstance(inner, exp.In) and inner.args.get("query") is not None:
+            return _subquery_predicate("in", True, inner.this, inner.args["query"], ctx)
         if isinstance(inner, exp.Is):
             col = _convert_operand(inner.this, ctx)
             if isinstance(col, ColumnRef):
@@ -318,6 +472,78 @@ def _convert_predicate(e: Optional[exp.Expression], ctx: QueryContext) -> Predic
             return Like(col, pat)
         return UnknownPredicate(e.sql())
     return UnknownPredicate(e.sql())
+
+
+def _subquery_predicate(kind: str, negated: bool, operand, query, ctx: QueryContext) -> Predicate:
+    """Analyse one WHERE subquery: its tables, correlation with the outer query, and IN column."""
+    inner = query.this if isinstance(query, exp.Subquery) else query
+    if not isinstance(inner, exp.Select):
+        return UnknownPredicate(query.sql())
+    inner_tables: dict[str, str] = {}
+    from_exp = inner.args.get("from") or inner.args.get("from_")
+    sources = ([from_exp.this] if from_exp is not None else []) + [j.this for j in inner.args.get("joins") or []]
+    for t in sources:
+        if not isinstance(t, exp.Table):
+            return UnknownPredicate(query.sql())   # derived tables inside the subquery: not modelled
+        if t.name not in ctx.schema:
+            raise SemanticError(f"Unknown table '{t.name}' in subquery.")
+        inner_tables[t.alias_or_name] = t.name
+
+    def inner_owner(col: exp.Column) -> Optional[str]:
+        q = col.table
+        if q:
+            return q if q in inner_tables else None
+        hits = [a for a, real in inner_tables.items() if ctx.schema[real].column(col.name) is not None]
+        return hits[0] if hits else None
+
+    outer_refs: list[ColumnRef] = []
+    for col in inner.find_all(exp.Column):
+        if isinstance(col.this, exp.Star) or inner_owner(col) is not None:
+            continue
+        outer_refs.append(ctx.resolve_column(col.name, col.table or None))   # raises if unknown
+
+    correlation = []
+    where = inner.args.get("where")
+    for c in _split_and(where.this if where is not None else None):
+        if isinstance(c, exp.EQ) and isinstance(c.this, exp.Column) and isinstance(c.expression, exp.Column):
+            for o, i in ((c.this, c.expression), (c.expression, c.this)):
+                if inner_owner(o) is None and (ia := inner_owner(i)) is not None:
+                    correlation.append((ctx.resolve_column(o.name, o.table or None), inner_tables[ia], i.name))
+
+    local = inner.copy()
+    kept = [c for c in _split_and(where.this if where is not None else None)
+            if all(inner_owner(x) is not None for x in c.find_all(exp.Column) if not isinstance(x.this, exp.Star))]
+    local.set("where", exp.Where(this=exp.and_(*kept)) if kept else None)
+
+    col_ref = None
+    inner_col = None
+    correlated = bool(outer_refs)
+    if kind == "in":
+        conv = _convert_operand(operand, ctx)
+        if not isinstance(conv, ColumnRef):
+            return UnknownPredicate(query.sql())
+        col_ref = conv
+        outer_refs.insert(0, conv)
+        proj = inner.expressions[0] if len(inner.expressions) == 1 else None
+        proj = proj.this if isinstance(proj, exp.Alias) else proj
+        if isinstance(proj, exp.Column) and (ia := inner_owner(proj)) is not None:
+            inner_col = (inner_tables[ia], proj.name)
+
+    return SubqueryPredicate(
+        kind=kind, negated=negated, subquery_sql=inner.sql(), col=col_ref, inner=inner_col,
+        correlated=correlated, outer_refs=outer_refs, correlation=correlation,
+        local_sql=local.sql(),
+    )
+
+
+def _split_and(e) -> list:
+    if e is None:
+        return []
+    if isinstance(e, exp.Paren):
+        return _split_and(e.this)
+    if isinstance(e, exp.And):
+        return _split_and(e.this) + _split_and(e.expression)
+    return [e]
 
 
 def _collect_aggregates(select: exp.Select) -> list[str]:

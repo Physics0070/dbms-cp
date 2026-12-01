@@ -22,6 +22,7 @@ from .relational_algebra import (
     NullCheck,
     Or,
     Predicate,
+    SubqueryPredicate,
     TruePredicate,
     UnknownPredicate,
 )
@@ -69,9 +70,25 @@ class SelectivityEstimator:
         self.stats = stats
         self.alias_to_table = alias_to_table
         self.cfg = settings or get_settings()
+        # alias -> fraction of rows (at this point of the plan) where that relation was
+        # NULL-extended by an outer join. Set by the cardinality model as it walks the plan.
+        self.null_extended: dict[str, float] = {}
 
     # -- public --------------------------------------------------------------
     def estimate(self, pred: Predicate) -> SelectivityEstimate:
+        e = self._estimate(pred)
+        col = getattr(pred, "col", None) if not isinstance(pred, Comparison) else pred.left
+        u = self.null_extended.get(col.table) if isinstance(col, ColumnRef) else None
+        if u and not isinstance(pred, (And, Or, SubqueryPredicate)):
+            # Null-extended rows have NULL in every column of that relation: they satisfy
+            # IS NULL and nothing else (comparisons with NULL are not TRUE).
+            base = e.selectivity * (1.0 - u)
+            e.selectivity = base + u if isinstance(pred, NullCheck) and not pred.negated else base
+            e.assumptions = e.assumptions + [f"{u:.1%} of rows are NULL-extended by an outer join"]
+            e.clamp()
+        return e
+
+    def _estimate(self, pred: Predicate) -> SelectivityEstimate:
         if pred is None or isinstance(pred, TruePredicate):
             return SelectivityEstimate(1.0, "no-op", ["no predicate"])
         if isinstance(pred, And):
@@ -86,6 +103,8 @@ class SelectivityEstimator:
             return self._estimate_null(pred)
         if isinstance(pred, InList):
             return self._estimate_in(pred)
+        if isinstance(pred, SubqueryPredicate):
+            return self._estimate_subquery(pred)
         if isinstance(pred, Like):
             return SelectivityEstimate(
                 self.cfg.default_range_selectivity,
@@ -163,7 +182,7 @@ class SelectivityEstimator:
             return inv.clamp()
 
         # range operators
-        return self._range_selectivity(cs, op, value)
+        return self._range_selectivity(cs, op, value, pred.left)
 
     def _equality_selectivity(self, cs, value, total: int) -> SelectivityEstimate:
         # 1) exact hit in the most-common-values histogram
@@ -176,8 +195,19 @@ class SelectivityEstimator:
                     ["value found in most-common-values list"],
                     {"value_count": cnt, "row_count": total},
                 ).clamp()
-        # 2) uniform distribution over non-null distinct values
+        # 2) not a common value: spread the remaining (non-NULL, non-MCV) rows evenly over
+        #    the remaining distinct values
         if cs.distinct_count > 0:
+            mcv_rows = sum(c for _, c in cs.most_common)
+            rest_values = cs.distinct_count - len(cs.most_common)
+            if total and cs.most_common and rest_values > 0:
+                rest_frac = max(0.0, 1.0 - cs.null_fraction - mcv_rows / total)
+                return SelectivityEstimate(
+                    rest_frac / rest_values,
+                    "non-MCV mass / non-MCV distinct values",
+                    ["value not among the most common values; uniform over the remaining values"],
+                    {"rest_fraction": round(rest_frac, 6), "rest_distinct": rest_values},
+                ).clamp()
             sel = (1.0 - cs.null_fraction) / cs.distinct_count
             return SelectivityEstimate(
                 sel,
@@ -187,7 +217,39 @@ class SelectivityEstimator:
             ).clamp()
         return SelectivityEstimate(self.cfg.default_eq_selectivity, "default-no-distinct", ["no distinct count"])
 
-    def _range_selectivity(self, cs, op: str, value) -> SelectivityEstimate:
+    def _hist_fraction_below(self, col: ColumnRef, value) -> Optional[float]:
+        """Fraction of non-NULL values below `value`, from the column's equi-depth histogram."""
+        if col.table is None:
+            return None
+        hist = self.stats.histogram(self.alias_to_table.get(col.table, col.table), col.column)
+        if not hist:
+            return None
+        total = sum(c for _, _, c in hist)
+        acc = 0.0
+        try:
+            for lo, hi, c in hist:
+                if hi < value:
+                    acc += c
+                elif lo > value:
+                    break
+                elif isinstance(value, (int, float)) and isinstance(lo, (int, float)) and hi > lo:
+                    acc += c * (value - lo) / (hi - lo)      # linear inside the bucket
+                else:
+                    acc += c * 0.5                           # non-numeric: half the bucket
+        except TypeError:                                    # literal type incomparable with the column
+            return None
+        return acc / total if total else None
+
+    def _range_selectivity(self, cs, op: str, value, col: Optional[ColumnRef] = None) -> SelectivityEstimate:
+        f = self._hist_fraction_below(col, value) if col is not None else None
+        if f is not None:
+            below = f if op in ("<", "<=") else 1.0 - f
+            return SelectivityEstimate(
+                below * (1.0 - cs.null_fraction),
+                f"equi-depth histogram ({self.cfg.histogram_buckets} buckets)",
+                ["values spread uniformly inside each bucket"],
+                {"fraction_below": round(f, 6), "null_fraction": round(cs.null_fraction, 6)},
+            ).clamp()
         lo = _as_number(cs.min_value)
         hi = _as_number(cs.max_value)
         v = _as_number(value)
@@ -213,6 +275,15 @@ class SelectivityEstimator:
         cs = self._col_stats(pred.col)
         if cs is None:
             return SelectivityEstimate(self.cfg.default_range_selectivity, "default-no-stats", ["no stats"])
+        fa = self._hist_fraction_below(pred.col, pred.low.value)
+        fb = self._hist_fraction_below(pred.col, pred.high.value)
+        if fa is not None and fb is not None:
+            return SelectivityEstimate(
+                max(0.0, fb - fa) * (1.0 - cs.null_fraction),
+                f"equi-depth histogram ({self.cfg.histogram_buckets} buckets)",
+                ["values spread uniformly inside each bucket"],
+                {"fraction_below_low": round(fa, 6), "fraction_below_high": round(fb, 6)},
+            ).clamp()
         lo = _as_number(cs.min_value)
         hi = _as_number(cs.max_value)
         a = _as_number(pred.low.value)
@@ -250,6 +321,76 @@ class SelectivityEstimator:
         return SelectivityEstimate(
             total, "sum of per-value equality selectivities", ["values assumed mutually exclusive"]
         ).clamp()
+
+
+    # -- semi-join / anti-join ---------------------------------------------------
+    def _estimate_subquery(self, p: SubqueryPredicate) -> SelectivityEstimate:
+        """Fraction of outer rows kept by [NOT] IN / [NOT] EXISTS.
+
+        The subquery (minus its correlated conjuncts) is estimated with this same model. Distinct
+        matching keys among its rows follow Cardenas' formula; the outer fraction that finds a
+        match follows the containment assumption (the smaller key set is contained in the larger).
+        """
+        from .cardinality import CardinalityEstimator, cardenas
+        from .parser import parse_query
+
+        try:
+            inner = parse_query(p.local_sql, self.stats.schema(), getattr(self.stats.adapter, "dialect", None))
+            inner_rows = CardinalityEstimator(self.stats, inner.alias_to_table, self.cfg).estimate(inner.ra_tree)
+        except Exception as e:
+            return SelectivityEstimate(self.cfg.default_range_selectivity, "default-subquery",
+                                       [f"subquery could not be estimated ({e}); configured default used"])
+
+        def stats_of(real: str, col: str):
+            return self.stats.column_stats(real, col)
+
+        if p.kind == "exists" and not p.correlated:
+            keep = 1.0 if inner_rows >= 0.5 else 0.0       # uncorrelated EXISTS is all-or-nothing
+            sel = 1.0 - keep if p.negated else keep
+            return SelectivityEstimate(sel, "uncorrelated EXISTS (all or nothing)",
+                                       [f"subquery estimated at {inner_rows} row(s)"], {"subquery_rows": inner_rows})
+
+        if p.kind == "in":
+            outer_col, inner_key = p.col, p.inner
+        elif p.correlation:
+            outer_col, inner_key = p.correlation[0][0], (p.correlation[0][1], p.correlation[0][2])
+        else:
+            return SelectivityEstimate(self.cfg.default_range_selectivity, "default-correlated",
+                                       ["correlation is not a simple equality; configured default used"])
+
+        ocs = self._col_stats(outer_col)
+        if ocs is None or ocs.distinct_count == 0:
+            return SelectivityEstimate(self.cfg.default_range_selectivity, "default-no-stats",
+                                       ["no statistics for the outer key"])
+        ics = stats_of(*inner_key) if inner_key else None
+        if ics and ics.distinct_count:
+            base = self.stats.row_count(inner_key[0])
+            d_inner = cardenas(ics.distinct_count, min(inner_rows, base), base)
+        else:
+            d_inner = inner_rows
+        # Both key sets come from one domain, at least as large as either full column. The
+        # subquery's filtered keys are a random sample of its full key column.
+        domain = max(ocs.distinct_count, ics.distinct_count if ics and ics.distinct_count else 0)
+        match = (1.0 - ocs.null_fraction) * min(1.0, d_inner / domain)
+        detail = {"subquery_rows": inner_rows, "distinct_inner_keys": round(d_inner, 2),
+                  "distinct_outer_keys": ocs.distinct_count, "key_domain": domain}
+        assumptions = ["containment: both key sets are drawn from one domain (the larger full column)",
+                       "the subquery's filters keep keys independently of the outer table",
+                       "distinct keys after the subquery's filters follow Cardenas' formula"]
+        if not p.negated:
+            kind = "semi-join (IN)" if p.kind == "in" else "semi-join (correlated EXISTS)"
+            return SelectivityEstimate(match, kind, assumptions, detail).clamp()
+        if p.kind == "exists":
+            return SelectivityEstimate(1.0 - match, "anti-join (NOT EXISTS)",
+                                       assumptions + ["NULL outer keys never match, so they are kept"], detail).clamp()
+        # NOT IN under three-valued logic
+        if inner_rows < 0.5:
+            return SelectivityEstimate(1.0, "NOT IN over an empty subquery", ["x NOT IN (empty) is TRUE for every row"], detail)
+        if ics is not None and ics.null_fraction * inner_rows >= 0.5:
+            return SelectivityEstimate(0.0, "NOT IN with NULLs in the subquery",
+                                       ["the subquery is expected to return a NULL, so x NOT IN (...) is never TRUE"], detail)
+        return SelectivityEstimate((1.0 - ocs.null_fraction) - match, "anti-join (NOT IN)",
+                                   assumptions + ["NULL outer keys make NOT IN unknown, so they are removed"], detail).clamp()
 
 
 def _values_equal(a, b) -> bool:

@@ -101,21 +101,35 @@ def optimize_query(
     run_index_advisor: bool = True,
 ) -> dict:
     t0 = time.perf_counter()
+    timings: dict[str, float] = {}
+    mark = [t0]
+
+    def lap(stage: str) -> None:
+        now = time.perf_counter()
+        timings[stage] = round((now - mark[0]) * 1000.0, 3)
+        mark[0] = now
+
     stats = StatisticsProvider(adapter)
     schema = adapter.get_schema()
+    lap("schema")
 
     parsed = parse_query(sql, schema, adapter.dialect)
+    lap("parse")
 
-    # cardinality annotation over the logical tree
+    # cardinality annotation over the logical tree (first use of statistics: a cold
+    # cache pays for collecting them here)
     card = CardinalityEstimator(stats, parsed.alias_to_table)
     final_rows = card.estimate(parsed.ra_tree)
+    lap("statistics_and_cardinality")
 
     # physical planning + cost-based selection
     planner = PhysicalPlanner(parsed, stats, schema)
     optimization = JoinOptimizer(planner).optimize()
+    lap("plan_search")
 
     # logical optimizations (before/after trees + quantified improvements)
-    logical = LogicalOptimizer(parsed, stats, schema).run()
+    logical = LogicalOptimizer(parsed, stats, schema, optimization).run()
+    lap("logical_rewrites")
 
     # SQLite EXPLAIN QUERY PLAN comparison
     try:
@@ -123,6 +137,7 @@ def optimize_query(
         explain_cmp = compare(optimization.selected.plan.to_dict(), eqp, parsed.alias_to_table)
     except Exception as e:  # pragma: no cover
         explain_cmp = {"error": str(e), "differences": [], "engine": None}
+    lap("engine_explain")
 
     # optional application benchmark
     benchmark = None
@@ -131,6 +146,7 @@ def optimize_query(
             benchmark = adapter.benchmark_query(sql)
         except Exception as e:  # pragma: no cover
             benchmark = {"error": str(e)}
+    lap("benchmark_execution")
 
     # reconstructed, verified optimized query
     try:
@@ -140,16 +156,32 @@ def optimize_query(
         )
     except Exception as e:  # pragma: no cover
         optimized_query = {"status": "error", "reasons": [str(e)], "sql": None, "changes": []}
+    lap("rewrite_verify_and_benchmark")
 
     # what-if index advisor
     index_advisor = None
     if run_index_advisor:
         try:
-            index_advisor = IndexAdvisor(parsed, stats, schema).recommend()
+            index_advisor = IndexAdvisor(parsed, stats, schema,
+                                         optimization.selected.plan.cumulative_cost).recommend()
         except Exception as e:  # pragma: no cover
             index_advisor = {"error": str(e), "recommendations": []}
+    lap("index_advisor")
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    executes = ("engine_explain", "benchmark_execution", "rewrite_verify_and_benchmark")
+    overhead_ms = round(sum(v for k, v in timings.items() if k not in executes), 3)
+
+    # Estimate vs the row count the engine actually returned (never substituted into the plan).
+    feedback = None
+    if benchmark and not benchmark.get("error") and benchmark.get("rows_returned") is not None:
+        est, act = optimization.selected.plan.rows, int(benchmark["rows_returned"])
+        feedback = {
+            "estimated_rows": est,
+            "actual_rows": act,
+            "q_error": round(max(max(est, 1) / max(act, 1), max(act, 1) / max(est, 1)), 3),
+            "note": "q-error = max(est/actual, actual/est); 1.0 is a perfect estimate.",
+        }
 
     return {
         "sql": sql,
@@ -157,6 +189,11 @@ def optimize_query(
         "database_backend": getattr(adapter, "backend_name", "SQLite"),
         "statistics_source": "Computed from the connected database",
         "optimization_time_ms": elapsed_ms,
+        # Optional breakdown: optimization_time_ms is the whole pipeline, which includes
+        # running the query (benchmark, equivalence check). optimizer_overhead_ms excludes them.
+        "timings_ms": timings,
+        "optimizer_overhead_ms": overhead_ms,
+        "estimation_feedback": feedback,
         "relational_algebra": parsed.ra_tree.to_dict(),
         "cardinality": {
             "estimated_final_rows": final_rows,

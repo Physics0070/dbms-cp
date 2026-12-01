@@ -218,6 +218,43 @@ class UnknownPredicate(Predicate):
         return {"type": "unknown", "text": self.text}
 
 
+@dataclass
+class SubqueryPredicate(Predicate):
+    """`x [NOT] IN (SELECT y …)` or `[NOT] EXISTS (SELECT …)` in WHERE.
+
+    A semi-join (anti-join when negated) seen from the outer query. `outer_refs` are the
+    outer columns the subquery depends on (the IN operand plus correlated references), so a
+    subquery that only touches one outer relation behaves like a filter on that relation.
+    `correlation` lists `outer = inner` equalities found in the subquery's WHERE.
+    """
+
+    kind: str                                   # "in" | "exists"
+    negated: bool
+    subquery_sql: str
+    col: Optional[ColumnRef] = None             # IN operand (outer side)
+    inner: Optional[tuple[str, str]] = None     # IN: (inner table, inner column) it is compared to
+    correlated: bool = False
+    outer_refs: list = field(default_factory=list)          # [ColumnRef]
+    correlation: list = field(default_factory=list)         # [(ColumnRef outer, inner_table, inner_col)]
+    local_sql: str = ""                                      # subquery minus correlated conjuncts
+
+    def columns(self) -> list[ColumnRef]:
+        return list(self.outer_refs)
+
+    def to_dict(self) -> dict:
+        return {
+            "type": "subquery", "kind": self.kind, "negated": self.negated,
+            "correlated": self.correlated, "subquery": self.subquery_sql,
+            "col": self.col.to_dict() if self.col else None,
+        }
+
+    def __str__(self) -> str:  # pragma: no cover
+        neg = "NOT " if self.negated else ""
+        if self.kind == "in":
+            return f"{self.col} {neg}IN ({self.subquery_sql})"
+        return f"{neg}EXISTS ({self.subquery_sql})"
+
+
 def flatten_conjuncts(pred: Optional[Predicate]) -> list[Predicate]:
     """Split an AND tree into a flat list of conjuncts (join order friendly)."""
     if pred is None or isinstance(pred, TruePredicate):
@@ -318,20 +355,21 @@ class Selection(RANode):
 class Projection(RANode):
     op = "Projection"
 
-    def __init__(self, columns: list[str], child: RANode, is_star: bool = False):
+    def __init__(self, columns: list[str], child: RANode, is_star: bool = False, distinct: bool = False):
         super().__init__([child])
         self.columns = columns
         self.is_star = is_star
+        self.distinct = distinct
 
     @property
     def child(self) -> RANode:
         return self.children[0]
 
     def _extra(self) -> dict:
-        return {"columns": self.columns, "is_star": self.is_star}
+        return {"columns": self.columns, "is_star": self.is_star, "distinct": self.distinct}
 
     def label(self) -> str:
-        return "π " + ("*" if self.is_star else ", ".join(self.columns))
+        return ("δ π " if self.distinct else "π ") + ("*" if self.is_star else ", ".join(self.columns))
 
 
 class Join(RANode):
@@ -402,3 +440,22 @@ class Sort(RANode):
 
     def label(self) -> str:
         return f"Sort {self.keys}"
+
+
+class Limit(RANode):
+    op = "Limit"
+
+    def __init__(self, limit: Optional[int], offset: int, child: RANode):
+        super().__init__([child])
+        self.limit = limit
+        self.offset = offset
+
+    @property
+    def child(self) -> RANode:
+        return self.children[0]
+
+    def _extra(self) -> dict:
+        return {"limit": self.limit, "offset": self.offset}
+
+    def label(self) -> str:
+        return f"Limit {self.limit}" + (f" offset {self.offset}" if self.offset else "")

@@ -28,6 +28,7 @@ from sqlglot import exp
 
 from ..database.adapter import DatabaseAdapter, TableSchema
 from .parser import ParsedQuery
+from .relational_algebra import And, Or, SubqueryPredicate
 
 
 @dataclass
@@ -91,6 +92,45 @@ class _Resolver:
         return owners[0] if len(owners) == 1 else None
 
 
+def _subquery_preds(p) -> list[SubqueryPredicate]:
+    if isinstance(p, SubqueryPredicate):
+        return [p]
+    if isinstance(p, (And, Or)):
+        return [x for part in p.parts for x in _subquery_preds(part)]
+    return []
+
+
+def subquery_reasons(parsed: ParsedQuery, schema: dict[str, TableSchema]) -> list[str]:
+    """Why each WHERE subquery is left as written: the precondition its unnesting would need."""
+    reasons: list[str] = []
+    for p in _subquery_preds(parsed.where):
+        if p.kind == "in" and not p.negated:
+            reasons.append(
+                f"{p.col} IN (subquery) is kept as a semi-join. Unnesting it into a JOIN is equivalent "
+                "only when the subquery's column has no duplicates; otherwise the join repeats outer "
+                "rows. The engine already evaluates IN as a semi-join.")
+        elif p.kind == "in":
+            msg = (f"{p.col} NOT IN (subquery) is not rewritten to NOT EXISTS or LEFT JOIN … IS NULL: under "
+                   "SQL's three-valued logic NOT IN yields no rows when the subquery returns a NULL, and "
+                   "those rewrites would keep rows that NOT IN drops.")
+            inner = p.inner and schema.get(p.inner[0])
+            col = inner.column(p.inner[1]) if inner else None
+            if col is not None and col.nullable:
+                msg += (f" Warning: {p.inner[0]}.{p.inner[1]} is nullable; if it ever holds NULL this query "
+                        "returns nothing. Use NOT EXISTS if that is not intended.")
+            reasons.append(msg)
+        elif not p.correlated:
+            reasons.append("Uncorrelated EXISTS is evaluated once and is TRUE or FALSE for every row; "
+                           "there is nothing to unnest.")
+        elif p.negated:
+            reasons.append("Correlated NOT EXISTS is kept as an anti-join. It is NULL-safe as written; "
+                           "LEFT JOIN … IS NULL is equivalent only on a non-nullable join key.")
+        else:
+            reasons.append("Correlated EXISTS is kept as a semi-join. Unnesting it into a JOIN needs "
+                           "DISTINCT over the outer rows to stay equivalent under bag semantics.")
+    return reasons
+
+
 def rewrite_query(
     parsed: ParsedQuery, best_order: list[str], schema: dict[str, TableSchema],
     dialect: str = "sqlite",
@@ -109,7 +149,8 @@ def rewrite_query(
         out.reasons.append("Only plain SELECT statements can be rewritten (no CTE / set operations).")
         return out
     if len(list(select.find_all(exp.Select))) > 1 or select.find(exp.Subquery):
-        out.reasons.append("Subqueries are not rewritten — moving predicates across them is not provably safe.")
+        out.reasons.extend(subquery_reasons(parsed, schema)
+                           or ["Subqueries are not rewritten — moving predicates across them is not provably safe."])
         return out
     if select.args.get("limit") or select.args.get("offset"):
         out.reasons.append("LIMIT/OFFSET present — reordering could change which rows are returned.")

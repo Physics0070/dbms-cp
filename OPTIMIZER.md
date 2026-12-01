@@ -20,12 +20,31 @@ The `sqlglot` AST is converted into an RA tree of nodes:
 - `Join(left, right, condition, join_type)`
 - `Aggregate(group_by, aggregates, child)`
 - `Sort(keys, child)`
+- `Limit(limit, offset, child)`; `Projection(..., distinct=True)` for `SELECT DISTINCT`;
+  `HAVING` is a `Selection` above the `Aggregate`.
 
 Columns are resolved dynamically: qualified columns use their alias; unqualified columns
 are matched against the **discovered** schema to find their owning table. Predicates are
 converted into a typed expression model (`Comparison`, `Between`, `InList`, `NullCheck`,
-`Like`, `And`, `Or`), and column-vs-column comparisons across tables are recognised as
-**join predicates**.
+`Like`, `And`, `Or`, `SubqueryPredicate`), and column-vs-column comparisons across tables are
+recognised as **join predicates**.
+
+Semantic checks (`SemanticError`; `/api/optimize` answers HTTP 422 with the message): an unqualified column found in two tables is
+**ambiguous**; an unknown column, an unknown qualifier, or an out-of-range `GROUP BY`/`ORDER BY`
+ordinal is rejected. Output aliases and ordinals in `GROUP BY`/`ORDER BY` resolve to the
+expression they name.
+
+`ON a AND b` is split into conjuncts: equi-join keys feed the join graph; a single-table filter on
+the joined side (or on either side of an inner join) runs at that table's scan. `IN`/`EXISTS`
+subqueries become `SubqueryPredicate`s that record their correlation (outer = inner equalities)
+and the subquery's SQL without the correlated conjuncts.
+
+**Outer joins.** A `LEFT JOIN` whose right side is filtered by a null-rejecting `WHERE` conjunct
+(a comparison, `IS NOT NULL`, `IN`, ... on that side; an `OR` only if every branch is) is
+simplified to an inner join and listed in `simplified_outer_joins`. Otherwise the right side is
+*nullable*: `WHERE` filters on it are never pushed below the join (`ParsedQuery.split_predicates`,
+the single source of truth for the planner and the logical analysis), and the join order is kept
+as written.
 
 Canonical (pre-optimization) tree, bottom-up:
 `Scan/Join → Selection(WHERE) → Aggregate(GROUP BY) → Projection(SELECT) → Sort(ORDER BY)`.
@@ -49,10 +68,17 @@ hardcoded.
 ## 5. Join-order search (`join_optimizer.py`)
 
 - A join graph is built from the query's join predicates.
-- **≤ 6 relations:** exhaustive enumeration of connected left-deep orders. Each order
-  becomes a candidate plan.
+- **Outer join present:** the written order is kept (reordering can change which rows are
+  NULL-extended); access paths and join methods are still chosen by cost.
+- **≤ 6 relations:** every left-deep order of the join graph that avoids a cross product while
+  a connected relation exists. A 4-table chain therefore has `2^(4-1) = 8` orders. All are
+  costed; the cheapest `MAX_CANDIDATES` are returned.
 - **> 6 relations:** System-R style **dynamic programming** over relation subsets
   (`best[subset]`), preferring connected joins.
+
+It is not exhaustive: bushy trees and cross-product orders of a connected graph are not
+enumerated. `optimization.search_space` says what was enumerated, what was pruned and whether
+the candidate list was capped.
 
 Each candidate is fully costed; the lowest cumulative cost wins. The result explains
 *why* (cost, join order, methods, margin over the next distinct candidate).
@@ -61,7 +87,8 @@ Each candidate is fully costed; the lowest cumulative cost wins. The result expl
 
 Operates on the actual RA tree and quantifies each idea by re-costing:
 
-- **Predicate Pushdown** — push single-table WHERE conjuncts to just above their scan.
+- **Predicate Pushdown** — push single-table WHERE conjuncts to just above their scan (never
+  across the NULL-supplying side of an outer join; those are listed as `kept_above_outer_join`).
 - **Join Reordering** — written order vs the cost-based best order.
 - **Projection Pushdown** — keep only the columns each downstream operator needs.
 
@@ -81,6 +108,15 @@ pushdown at all is reported separately as a labelled reference, because no engin
   delta and affected operator. The index is simulated in our cost model, not by the engine, and
   no index is created unless `ALLOW_INDEX_CREATION=true` and the user confirms.
 
+### Timing
+
+`optimization_time_ms` is the whole request pipeline, **including executing the query**
+(the benchmark's warm-up and measured runs, the equivalence check and the rewrite's benchmark).
+`timings_ms` breaks it down per stage and `optimizer_overhead_ms` sums only the stages that do
+not execute the query. Measured on the 40k-order benchmark DB, a 4-table join: pipeline 778 ms,
+of which 763 ms is the 7 benchmark executions; optimizer overhead 14 ms. The index advisor reuses
+the selected plan's cost as its baseline and the logical analysis reuses the join search.
+
 ## 8. Optimized-query reconstruction (`rewriter.py`)
 
 The one thing a rewrite can control is **join order**. SQLite already applies single-table
@@ -94,7 +130,11 @@ written one, so the order is pinned with `CROSS JOIN … ON`, which SQLite treat
 conditions move to the earliest join that has all their tables; everything else stays untouched.
 
 It declines anything that could change results: outer joins, subqueries/CTEs/set operations,
-`LIMIT/OFFSET`, unresolved columns. `SELECT *` keeps the written order because it fixes output
+`LIMIT/OFFSET`, unresolved columns. Each WHERE subquery gets the precondition its unnesting would
+need: `IN` → a JOIN repeats outer rows unless the subquery column is unique; correlated `EXISTS`
+→ needs DISTINCT over the outer rows; `NOT EXISTS` → `LEFT JOIN … IS NULL` only on a non-nullable
+key; `NOT IN` → not an anti-join under three-valued logic, with a warning when the subquery
+column is nullable (one NULL makes the query return nothing). `SELECT *` keeps the written order because it fixes output
 column order. The query is reported as **rewritten** only if the cost model estimates a gain above
 `MIN_ESTIMATED_GAIN_PCT` against the query as written; otherwise the answer is "already optimal".
 

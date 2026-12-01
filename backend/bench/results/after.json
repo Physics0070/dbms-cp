@@ -1,0 +1,398 @@
+{
+  "database": "bench_s11_4000_40000_800.db",
+  "seed": 11,
+  "sizes": [
+    4000,
+    40000,
+    800
+  ],
+  "repeat": 5,
+  "python": "3.12.9",
+  "results": [
+    {
+      "name": "group_by_column",
+      "sql": "SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id",
+      "est_tree": 2638,
+      "est_plan": 2638,
+      "actual": 2638,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1233.595,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.399,
+      "execution_ms_median": 10.3286,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "group_by_alias",
+      "sql": "SELECT customer_id AS c, COUNT(*) FROM orders GROUP BY c",
+      "est_tree": 2638,
+      "est_plan": 2638,
+      "actual": 2638,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1233.595,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.422,
+      "execution_ms_median": 10.3643,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "group_by_ordinal",
+      "sql": "SELECT customer_id, COUNT(*) FROM orders GROUP BY 1",
+      "est_tree": 2638,
+      "est_plan": 2638,
+      "actual": 2638,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1233.595,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.338,
+      "execution_ms_median": 10.1738,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "group_by_low_ndv",
+      "sql": "SELECT status, COUNT(*) FROM orders GROUP BY status",
+      "est_tree": 5,
+      "est_plan": 5,
+      "actual": 5,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1201.0125,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.334,
+      "execution_ms_median": 9.4029,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "distinct",
+      "sql": "SELECT DISTINCT customer_id FROM orders",
+      "est_tree": 2638,
+      "est_plan": 2638,
+      "actual": 2638,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1327.0,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.091,
+      "execution_ms_median": 7.0564,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "equality_mcv",
+      "sql": "SELECT * FROM orders WHERE status = 'completed'",
+      "est_tree": 23985,
+      "est_plan": 23985,
+      "actual": 23985,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1259.9625,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.182,
+      "execution_ms_median": 29.0574,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "inequality",
+      "sql": "SELECT * FROM orders WHERE status <> 'completed'",
+      "est_tree": 16015,
+      "est_plan": 16015,
+      "actual": 16015,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1240.0375,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.259,
+      "execution_ms_median": 19.3585,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "range_numeric",
+      "sql": "SELECT * FROM orders WHERE total BETWEEN 100 AND 500",
+      "est_tree": 2346,
+      "est_plan": 2346,
+      "actual": 2602,
+      "q_error_tree": 1.109,
+      "q_error_plan": 1.109,
+      "selected_cost": 1205.865,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.252,
+      "execution_ms_median": 4.8143,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "range_open",
+      "sql": "SELECT * FROM orders WHERE total > 750",
+      "est_tree": 35584,
+      "est_plan": 35584,
+      "actual": 35417,
+      "q_error_tree": 1.005,
+      "q_error_plan": 1.005,
+      "selected_cost": 1288.96,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.187,
+      "execution_ms_median": 41.8969,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "range_text_date",
+      "sql": "SELECT * FROM orders WHERE order_date >= '2024-01-01'",
+      "est_tree": 23600,
+      "est_plan": 23600,
+      "actual": 23752,
+      "q_error_tree": 1.006,
+      "q_error_plan": 1.006,
+      "selected_cost": 1259.0,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.27,
+      "execution_ms_median": 27.8027,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "in_subquery",
+      "sql": "SELECT * FROM orders WHERE customer_id IN (SELECT customer_id FROM customers WHERE country = 'India')",
+      "est_tree": 3810,
+      "est_plan": 3810,
+      "actual": 5189,
+      "q_error_tree": 1.362,
+      "q_error_plan": 1.362,
+      "selected_cost": 1209.525,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 3.57,
+      "execution_ms_median": 10.3337,
+      "rewrite_status": "unsupported"
+    },
+    {
+      "name": "exists_correlated",
+      "sql": "SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.order_id AND oi.quantity > 3)",
+      "est_tree": 35044,
+      "est_plan": 35044,
+      "actual": 28961,
+      "q_error_tree": 1.21,
+      "q_error_plan": 1.21,
+      "selected_cost": 1287.61,
+      "join_order": [
+        "o"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 4.074,
+      "execution_ms_median": 60.6484,
+      "rewrite_status": "unsupported"
+    },
+    {
+      "name": "not_exists",
+      "sql": "SELECT * FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id)",
+      "est_tree": 1362,
+      "est_plan": 1362,
+      "actual": 1362,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 123.405,
+      "join_order": [
+        "c"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 3.273,
+      "execution_ms_median": 3582.4292,
+      "rewrite_status": "unsupported"
+    },
+    {
+      "name": "left_anti_join",
+      "sql": "SELECT c.name FROM customers c LEFT JOIN orders o ON o.customer_id = c.customer_id WHERE o.order_id IS NULL",
+      "est_tree": 1362,
+      "est_plan": 1362,
+      "actual": 1362,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1777.025,
+      "join_order": [
+        "c",
+        "o"
+      ],
+      "method": "written join order (query has an outer join)",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.76,
+      "execution_ms_median": 26.956,
+      "rewrite_status": "unsupported"
+    },
+    {
+      "name": "left_join",
+      "sql": "SELECT c.name, o.total FROM customers c LEFT JOIN orders o ON o.customer_id = c.customer_id",
+      "est_tree": 41362,
+      "est_plan": 41362,
+      "actual": 41362,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1463.405,
+      "join_order": [
+        "c",
+        "o"
+      ],
+      "method": "written join order (query has an outer join)",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.635,
+      "execution_ms_median": 59.5639,
+      "rewrite_status": "unsupported"
+    },
+    {
+      "name": "join_2_filter",
+      "sql": "SELECT c.name, o.total FROM customers c JOIN orders o ON o.customer_id = c.customer_id WHERE o.status = 'completed'",
+      "est_tree": 23985,
+      "est_plan": 23985,
+      "actual": 23985,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1659.8125,
+      "join_order": [
+        "c",
+        "o"
+      ],
+      "method": "left-deep enumeration of connected join orders",
+      "orders_considered": 2,
+      "optimizer_ms_median": 2.87,
+      "execution_ms_median": 20.4378,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "join_on_and",
+      "sql": "SELECT c.name, o.total FROM customers c JOIN orders o ON o.customer_id = c.customer_id AND o.status = 'completed'",
+      "est_tree": 23985,
+      "est_plan": 23985,
+      "actual": 23985,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1659.8125,
+      "join_order": [
+        "c",
+        "o"
+      ],
+      "method": "left-deep enumeration of connected join orders",
+      "orders_considered": 2,
+      "optimizer_ms_median": 1.841,
+      "execution_ms_median": 20.1504,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "join_4",
+      "sql": "SELECT c.name, p.name, oi.quantity FROM customers c JOIN orders o ON o.customer_id = c.customer_id JOIN order_items oi ON oi.order_id = o.order_id JOIN products p ON p.product_id = oi.product_id WHERE p.price > 100",
+      "est_tree": 86683,
+      "est_plan": 86666,
+      "actual": 87490,
+      "q_error_tree": 1.009,
+      "q_error_plan": 1.01,
+      "selected_cost": 6163.855,
+      "join_order": [
+        "c",
+        "o",
+        "oi",
+        "p"
+      ],
+      "method": "left-deep enumeration of connected join orders",
+      "orders_considered": 8,
+      "optimizer_ms_median": 3.354,
+      "execution_ms_median": 106.0238,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "join_agg",
+      "sql": "SELECT c.country, SUM(o.total) FROM customers c JOIN orders o ON o.customer_id = c.customer_id GROUP BY c.country",
+      "est_tree": 10,
+      "est_plan": 10,
+      "actual": 10,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 1761.025,
+      "join_order": [
+        "c",
+        "o"
+      ],
+      "method": "left-deep enumeration of connected join orders",
+      "orders_considered": 2,
+      "optimizer_ms_median": 2.149,
+      "execution_ms_median": 16.4233,
+      "rewrite_status": "no_change"
+    },
+    {
+      "name": "limit",
+      "sql": "SELECT * FROM orders ORDER BY total DESC LIMIT 10",
+      "est_tree": 10,
+      "est_plan": 10,
+      "actual": 10,
+      "q_error_tree": 1.0,
+      "q_error_plan": 1.0,
+      "selected_cost": 7415.11,
+      "join_order": [
+        "orders"
+      ],
+      "method": "single-relation access-path selection",
+      "orders_considered": 1,
+      "optimizer_ms_median": 1.218,
+      "execution_ms_median": 2.3087,
+      "rewrite_status": "unsupported"
+    }
+  ],
+  "summary": {
+    "queries": 20,
+    "errors": 0,
+    "q_error_tree": {
+      "geomean": 1.032,
+      "median": 1.0,
+      "max": 1.362,
+      "within_2x": 20
+    },
+    "q_error_plan": {
+      "geomean": 1.032,
+      "median": 1.0,
+      "max": 1.362,
+      "within_2x": 20
+    },
+    "optimizer_ms_median_total": 38.478
+  }
+}
