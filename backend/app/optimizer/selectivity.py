@@ -130,14 +130,81 @@ class SelectivityEstimator:
         return self.stats.table_stats(real).row_count
 
     def _estimate_and(self, pred: And) -> SelectivityEstimate:
-        sel = 1.0
-        methods = []
-        assumptions = ["independence assumption between AND terms"]
-        for p in pred.parts:
+        return self.estimate_all(pred.parts)
+
+    def estimate_all(self, preds: list) -> SelectivityEstimate:
+        """Selectivity of a conjunction.
+
+        Range/equality conditions on the same column against literals are combined into one
+        interval, so `x > 5 AND x > 4` is counted once and `x > 5 AND x < 2` is 0; constant
+        conditions (`1 = 1`) are evaluated by SQLite; the remaining terms multiply
+        (independence assumption).
+        """
+        flat: list = []
+        for p in preds:
+            flat.extend(p.parts if isinstance(p, And) else [p])
+        groups: dict = {}
+        rest: list = []
+        for p in flat:
+            if isinstance(p, Comparison) and isinstance(p.right, Literal) and p.op in ("<", "<=", ">", ">=", "=") \
+                    and p.left.table is not None and p.right.value is not None:
+                groups.setdefault((p.left.table, p.left.column), []).append(p)
+            else:
+                rest.append(p)
+        sel, methods, assumptions = 1.0, [], []
+        for p in rest:
+            c = _constant_truth(p)
+            if c is not None:
+                sel *= 1.0 if c else 0.0
+                methods.append(f"constant {'TRUE' if c else 'FALSE'}")
+                continue
             e = self.estimate(p)
             sel *= e.selectivity
             methods.append(e.method)
+        for (_, _), ps in groups.items():
+            e = self._interval(ps) if len(ps) > 1 else self.estimate(ps[0])
+            sel *= e.selectivity
+            methods.append(e.method)
+            assumptions += [a for a in e.assumptions if a not in assumptions]
+        if len(methods) > 1:
+            assumptions.append("independence assumption between conditions on different columns")
         return SelectivityEstimate(sel, f"and({', '.join(methods)})", assumptions).clamp()
+
+    def _interval(self, ps: list) -> SelectivityEstimate:
+        """Several literal comparisons on one column as one interval."""
+        vals = [p.right.value for p in ps]
+        if len({isinstance(v, str) for v in vals}) > 1:          # mixed types: no interval logic
+            s = 1.0
+            for p in ps:
+                s *= self.estimate(p).selectivity
+            return SelectivityEstimate(s, "and (mixed literal types)", ["independence"]).clamp()
+        eqs = {p.right.value for p in ps if p.op == "="}
+        lows = [p for p in ps if p.op in (">", ">=")]
+        highs = [p for p in ps if p.op in ("<", "<=")]
+        lo = max(lows, key=lambda p: (p.right.value, p.op == ">")) if lows else None
+        hi = min(highs, key=lambda p: (p.right.value, p.op != "<")) if highs else None
+        empty = len(eqs) > 1
+        if eqs and not empty:
+            v = next(iter(eqs))
+            empty = bool((lo and (v < lo.right.value or (v == lo.right.value and lo.op == ">"))) or
+                         (hi and (v > hi.right.value or (v == hi.right.value and hi.op == "<"))))
+        if lo and hi and (lo.right.value > hi.right.value or
+                          (lo.right.value == hi.right.value and (lo.op == ">" or hi.op == "<"))):
+            empty = True
+        if empty:
+            return SelectivityEstimate(0.0, "contradictory conditions on one column", ["the interval is empty"])
+        if eqs:
+            return self.estimate(next(p for p in ps if p.op == "="))
+        if lo and hi:
+            s_lo, s_hi = self.estimate(lo), self.estimate(hi)
+            cs = self._col_stats(lo.left)
+            nonnull = (1.0 - (cs.null_fraction if cs else 0.0)) * (1.0 - self.null_extended.get(lo.left.table, 0.0))
+            return SelectivityEstimate(
+                max(0.0, s_lo.selectivity + s_hi.selectivity - nonnull),
+                f"interval on {lo.left} ({s_lo.method})",
+                ["P(a < x < b) = P(x > a) + P(x < b) - P(x is not NULL)"] + s_lo.assumptions,
+            ).clamp()
+        return self.estimate(lo or hi)
 
     def _estimate_or(self, pred: Or) -> SelectivityEstimate:
         # P(A or B) = P(A) + P(B) - P(A)P(B), generalised
@@ -391,6 +458,23 @@ class SelectivityEstimator:
                                        ["the subquery is expected to return a NULL, so x NOT IN (...) is never TRUE"], detail)
         return SelectivityEstimate((1.0 - ocs.null_fraction) - match, "anti-join (NOT IN)",
                                    assumptions + ["NULL outer keys make NOT IN unknown, so they are removed"], detail).clamp()
+
+
+def _constant_truth(p) -> Optional[bool]:
+    """Truth value of a predicate with no column references (`1 = 1`), evaluated by SQLite."""
+    if not isinstance(p, UnknownPredicate):
+        return None
+    try:
+        import sqlite3
+        import sqlglot
+        from sqlglot import exp as _exp
+        tree = sqlglot.parse_one(p.text, read="sqlite")
+        if tree.find(_exp.Column) or tree.find(_exp.Select):
+            return None
+        v = sqlite3.connect(":memory:").execute(f"SELECT CASE WHEN ({p.text}) THEN 1 ELSE 0 END").fetchone()[0]
+        return bool(v)
+    except Exception:
+        return None
 
 
 def _values_equal(a, b) -> bool:

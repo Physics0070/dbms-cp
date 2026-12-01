@@ -79,6 +79,31 @@ shape needs derived tables, which forces materialisation), inner-join eliminatio
 unnesting of correlated `IN`, decorrelation inside aggregating outer queries, rewriting under
 `RIGHT/FULL` joins, common-subexpression extraction beyond identical subqueries.
 
+## Cost model and calibration
+
+`cost.py` counts the *work* a candidate does — statements, rows scanned, pages read, B-tree probe steps
+and matches, sort work (n·log n, including SQLite's automatic indexes and IN-list indexes), rows
+aggregated, rows written to temporary tables, correlated subquery executions, rows filtered, rows
+output — and multiplies by weights. Correlated subqueries are costed per outer row with a warm page
+cache; an unused LEFT JOIN on a unique key costs nothing (SQLite omits it itself).
+
+The weights are fitted, not guessed: `bench/calibrate.py` takes latencies measured by
+`bench/framework.py` and fits non-negative weights by least squares on relative error, written to
+`sql_rewrite/calibration.json` (unit ≈ ms on the calibration machine). They were fitted on the two
+*small* benchmark databases only; the medium and large databases are held out and reported separately
+in [backend/bench/results/REPORT.md](backend/bench/results/REPORT.md). Set `REWRITE_USE_CALIBRATION=false`
+to fall back to the configured constants. A calibration is machine-specific: refit after moving to
+different hardware.
+
+**Rewrites switched off by evidence.** Across the five benchmark databases, IN → EXISTS was slower in
+6 of 8 measured cases and NOT IN → anti-join in 6 of 9 (SQLite builds one temporary index for an
+IN/NOT IN list, which is already cheap). Both remain implemented and equivalence-tested, but are off by
+default (`REWRITE_IN_TO_EXISTS`, `REWRITE_NOT_IN_ANTI_JOIN`). NOT EXISTS → anti-join was faster in 10 of
+10 cases and stays on.
+
+**Statement timeout.** Every SQLite statement is interrupted after `SQLITE_STATEMENT_TIMEOUT_MS`
+(30 s). If verification cannot finish within it, the rewrite is reported as `unverified` and withheld.
+
 ## Cost-based selection
 
 Decorrelation, eager aggregation and each IN/EXISTS site are choices. The engine builds the default

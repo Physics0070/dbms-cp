@@ -35,6 +35,10 @@ from .adapter import (
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
+class QueryTimeout(sqlite3.OperationalError):
+    """A statement ran longer than SQLITE_STATEMENT_TIMEOUT_MS and was interrupted."""
+
+
 class DatabaseUnavailable(RuntimeError):
     """The configured/requested database cannot be opened."""
 
@@ -104,9 +108,22 @@ class SqliteAdapter(DatabaseAdapter):
         return not self._settings.allow_index_creation
 
     def _rows(self, sql: str, params: Optional[list] = None) -> tuple[list[str], list[tuple]]:
+        limit_ms = self._settings.sqlite_statement_timeout_ms
         with self._lock:
-            cur = self._conn.execute(sql, params or [])
-            rows = cur.fetchall()
+            if limit_ms and limit_ms > 0:
+                deadline = time.perf_counter() + limit_ms / 1000.0
+                # called every N virtual-machine steps; a non-zero return interrupts the statement
+                self._conn.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 20000)
+            try:
+                cur = self._conn.execute(sql, params or [])
+                rows = cur.fetchall()
+            except sqlite3.OperationalError as e:
+                if limit_ms and "interrupted" in str(e).lower():
+                    raise QueryTimeout(
+                        f"Statement stopped after {limit_ms} ms (SQLITE_STATEMENT_TIMEOUT_MS).") from e
+                raise
+            finally:
+                self._conn.set_progress_handler(None, 0)
             cols = [d[0] for d in cur.description] if cur.description else []
             return cols, [tuple(r) for r in rows]
 

@@ -92,8 +92,10 @@ def build_optimized_query(
         report["transformations_rejected"] = eng.get("rejections", [])
         report["rewrite_candidates"] = eng.get("candidates", [])
         report["rewrite_timings_ms"] = eng.get("timings_ms", {})
-        if eng["status"] == "rejected" and report["status"] in ("unsupported", "no_change"):
-            report["status"] = "rejected"
+        if eng["status"] in ("rejected", "unverified") and report["status"] in ("unsupported", "no_change"):
+            report["status"] = eng["status"]
+        elif eng["status"] == "no_change" and report["status"] == "unsupported":
+            report["status"] = "no_change"      # the engine analysed it and found nothing cheaper
             report["rejected_sql"] = eng.get("rejected_sql")
     return report
 

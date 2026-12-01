@@ -406,6 +406,15 @@ def _convert_operand(e: exp.Expression, ctx: QueryContext) -> Operand:
         inner = _convert_operand(e.this, ctx)
         if isinstance(inner, Literal) and isinstance(inner.value, (int, float)):
             return Literal(-inner.value)
+    if isinstance(e, exp.Paren):
+        return _convert_operand(e.this, ctx)
+    if isinstance(e, (exp.Add, exp.Sub, exp.Mul)):
+        # constant arithmetic (`500 - 1`) is a literal for estimation purposes
+        a, b = _convert_operand(e.this, ctx), _convert_operand(e.expression, ctx)
+        if isinstance(a, Literal) and isinstance(b, Literal) and \
+                all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (a.value, b.value)):
+            return Literal(a.value + b.value if isinstance(e, exp.Add) else
+                           a.value - b.value if isinstance(e, exp.Sub) else a.value * b.value)
     # fallback: treat as opaque literal (its SQL text)
     return Literal(e.sql())
 
@@ -551,7 +560,8 @@ def _collect_aggregates(select: exp.Select) -> list[str]:
     for e in select.expressions:
         target = e.this if isinstance(e, exp.Alias) else e
         for node in target.find_all(_AGG_FUNCS):
-            aggs.append(node.sql())
+            if node.find_ancestor(exp.Select) is select:      # skip aggregates inside subqueries
+                aggs.append(node.sql())
     # de-dup preserving order
     seen: set[str] = set()
     out = []

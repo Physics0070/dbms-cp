@@ -145,9 +145,7 @@ class PhysicalPlanner:
             ts = self.schema[real]
             rc = self.stats.row_count(real)
             preds = per_alias.get(alias, [])
-            local_sel = 1.0
-            for p in preds:
-                local_sel *= self.sel.estimate(p).selectivity
+            local_sel = self.sel.estimate_all(preds).selectivity if preds else 1.0
             self.relations[alias] = RelationInfo(
                 alias=alias, real=real, schema=ts, row_count=rc,
                 local_preds=preds, local_selectivity=local_sel,
@@ -344,9 +342,7 @@ class PhysicalPlanner:
         plan = join_plan
         # residual multi-table predicates -> Filter
         if self.global_preds:
-            sel = 1.0
-            for p in self.global_preds:
-                sel *= self.sel.estimate(p).selectivity
+            sel = self.sel.estimate_all(self.global_preds).selectivity
             fcost = self.cost.filter(plan.rows)
             plan = PhysicalPlan(
                 "Filter", [plan], plan.rows * sel, fcost, plan.cumulative_cost + fcost.total,

@@ -70,6 +70,15 @@ class Engine:
         if choices.get("decorrelate", True):
             rules.decorrelate_scalars(ast, ctx); qualify(ast, self.schema)
         sites = rules.find_sites(ast, ctx)
+        for s in sites:
+            if s.kind == "in" and not self.cfg.rewrite_in_to_exists and "exists" in s.options:
+                s.options = [o for o in s.options if o != "exists"]
+            if s.kind == "not_in" and not self.cfg.rewrite_not_in_anti_join:
+                s.options = ["keep"]
+                ctx.reject("NOT IN to anti-join",
+                           f"{s.label} kept: the rewrite is valid here (both columns NOT NULL) but measured slower "
+                           "than SQLite's own NOT IN handling in most benchmark cases, so it is off by default "
+                           "(REWRITE_NOT_IN_ANTI_JOIN).")
         picks = choices.get("sites", {})
         for k in sorted(range(len(sites)), key=lambda k: -sites[k].index):
             opt = picks.get(k, "keep")
@@ -194,6 +203,7 @@ class Engine:
         empty = build_dataset(ddl, self.schema, 0, [], [], empty=True)
         want = _output_names(empty, _strip(sql))
         failures = []
+        unchecked = False
         for c in ranked[:3]:
             ok, fixed = _fix_names(c["ast"], want, empty)
             new_sql = c["ast"].sql(dialect="sqlite", pretty=True)
@@ -227,8 +237,10 @@ class Engine:
                                     "improvement_pct": gain(c)}
                 return out
             failures.append((new_sql, eq.get("note", "not equal")))
+            if not eq.get("checked"):
+                unchecked = True
         empty.close()
-        out["status"] = "rejected"
+        out["status"] = "unverified" if unchecked else "rejected"
         out["rejected_sql"] = failures[0][0] if failures else None
         out["rejections"].append({"name": "Equivalence verification", "reason":
                                   "no candidate passed verification: " + failures[0][1] if failures else "none"})

@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     max_upload_mb: int = 100                    # reject larger SQLite uploads
     allow_private_network: bool = False         # remote DB hosts that resolve to private/loopback IPs are blocked
     pg_statement_timeout_ms: int = 30000        # server-side cap per PostgreSQL statement
+    sqlite_statement_timeout_ms: int = 30000    # SQLite statements are interrupted after this; 0 disables
     pg_connect_timeout_s: int = 8
     allow_path_connect: bool = True             # False on hosted deployments: only uploads/startup DB
 
@@ -70,6 +71,11 @@ class Settings(BaseSettings):
     rewrite_max_candidates: int = 24     # SQL rewrite candidates costed per query
     rewrite_budget_ms: float = 1500.0    # planning-time budget for the rewrite candidate search
     rewrite_verify_datasets: int = 6     # generated adversarial datasets per verification (plus one empty)
+    rewrite_use_calibration: bool = True # use sql_rewrite/calibration.json weights when present
+    # Off by default: measured slower than SQLite's own IN-list handling in most benchmark cases
+    # (bench/results/REPORT.md). Both rewrites remain equivalence-safe when switched on.
+    rewrite_in_to_exists: bool = False
+    rewrite_not_in_anti_join: bool = False
 
     # --- Misc ---------------------------------------------------------------
     history_limit: int = 200

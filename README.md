@@ -25,11 +25,18 @@ For a read-only `SELECT`, the backend:
 4. **Estimates** selectivity and cardinality, then **costs** candidate physical plans with an
    explicit, documented cost model ([COST_MODEL.md](COST_MODEL.md)).
 5. **Picks the cheapest plan** and explains why it won.
-6. **Suggests a reordered query** (join order only) and **verifies** it returns the same rows.
+6. **Rewrites the SQL** — decorrelates subqueries, turns EXISTS/NOT EXISTS into semi-/anti-joins,
+   removes redundant joins, DISTINCT and predicates, pre-aggregates before joins — and **verifies**
+   the rewrite returns the same rows on your database and on generated adversarial databases
+   ([REWRITE_ENGINE.md](REWRITE_ENGINE.md)).
 7. **Benchmarks** the original and the rewrite and reports *faster / slower / no measurable
    difference* — never a speedup the measurements don't support.
 8. **Compares with SQLite's own `EXPLAIN QUERY PLAN`**, advises on hypothetical indexes, and
    explains the result with an optional AI copilot (works offline without a key).
+
+Measured across 5 databases and 415 generated queries: 74 verified rewrites — 58 faster,
+12 indistinguishable, 2 slower; q-error geomean 1.05–1.13 on databases held out from calibration.
+See [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Being honest about results
 

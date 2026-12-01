@@ -73,6 +73,13 @@ same model (`d_sub` = distinct keys among its estimated rows, below). Filters on
 NULL-supplying side of an outer join are adjusted for the NULL-extended fraction `u`
 of rows: `IS NULL` → `s·(1-u) + u`, anything else → `s·(1-u)`.
 
+**Conjunctions** (`SelectivityEstimator.estimate_all`, used by the planner, the cardinality model
+and the rewrite cost model): literal comparisons on the *same* column are merged into one interval,
+`P(a < x < b) = P(x > a) + P(x < b) - P(x is not NULL)`, so `x > 5 AND x > 4` counts once and
+`x > 500 AND x < 100` is 0. Constant conditions (`1 = 1`, `2 > 3`) are evaluated by SQLite itself, and
+constant arithmetic (`500 - 1`) is folded before estimation. Conditions on different columns still
+multiply (independence). The benchmark framework found each of these as a q-error outlier.
+
 Fallbacks (`DEFAULT_EQ_SELECTIVITY`, `DEFAULT_RANGE_SELECTIVITY`,
 `DEFAULT_JOIN_SELECTIVITY`) are configuration values, used only when statistics are
 unavailable. All results are clamped to `[0, 1]`.
@@ -94,6 +101,8 @@ unavailable. All results are clamped to `[0, 1]`.
   uses `DEFAULT_UNKNOWN_NDV` and is reported as `low_confidence` — never silently as 1 value.
   GROUP BY / ORDER BY output aliases and ordinals (`GROUP BY 1`) resolve to the column they name.
 - **Limit** → `min(limit, input - offset)`.
+- Aggregates inside a scalar subquery belong to the subquery: `SELECT c.id, (SELECT COUNT(*) …) FROM c`
+  is estimated at |c| rows, not as a one-row aggregate.
 - **Projection / Sort** → pass-through.
 
 Every `optimize` response with a benchmark carries `estimation_feedback`:
