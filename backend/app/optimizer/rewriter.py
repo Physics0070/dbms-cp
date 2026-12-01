@@ -39,6 +39,7 @@ class RewriteOutcome:
     reasons: list[str] = field(default_factory=list)
     join_order: list[str] = field(default_factory=list)
     original_order: list[str] = field(default_factory=list)
+    skip: str = ""                       # why it was not attempted: "semantic_safety" | "unsupported_feature"
 
 
 def _split_conjuncts(e: Optional[exp.Expression]) -> list[exp.Expression]:
@@ -142,19 +143,35 @@ def rewrite_query(
             f"Join-order rewriting pins the order with CROSS JOIN ... ON, which only SQLite honours. "
             f"The {dialect} planner chooses its own join order, so no rewrite is offered for it."
         )
+        out.skip = "unsupported_feature"
         return out
 
     select = parsed.ast
     if not isinstance(select, exp.Select):
         out.reasons.append("Only plain SELECT statements can be rewritten (no CTE / set operations).")
+        out.skip = "unsupported_feature"
         return out
-    if len(list(select.find_all(exp.Select))) > 1 or select.find(exp.Subquery):
+    from .sql_rewrite.verify import nondeterministic
+    nd = nondeterministic(select)
+    if nd:
+        out.reasons.append(f"{', '.join(nd)} can return a different value on every execution, so a rewrite "
+                           "cannot be checked against the original; skipped for semantic safety.")
+        out.skip = "semantic_safety"
+        return out
+    if select.find(exp.With) or len(list(select.find_all(exp.Select))) > 1 or select.find(exp.Subquery):
         out.reasons.extend(subquery_reasons(parsed, schema)
                            or ["Subqueries are not rewritten — moving predicates across them is not provably safe."])
+        out.skip = "semantic_safety"
+        return out
+    if (select.args.get("limit") or select.args.get("offset")) and not select.args.get("order"):
+        out.reasons.append("LIMIT/OFFSET without ORDER BY returns an arbitrary subset of rows; a different "
+                           "join order may return a different subset, so the join order is not rewritten.")
+        out.skip = "semantic_safety"
         return out
     if select.args.get("limit") or select.args.get("offset"):
-        out.reasons.append("LIMIT/OFFSET present — reordering could change which rows are returned.")
-        return out
+        out.reasons.append("LIMIT/OFFSET with ORDER BY: reordering joins keeps the ORDER BY and the LIMIT, but "
+                           "rows tied on the sort keys at the cut could differ, so the rewrite must return "
+                           "exactly the same rows in exactly the same order to be accepted.")
 
     from_key = "from_" if "from_" in select.args else "from"
     from_exp = select.args.get(from_key)
@@ -166,9 +183,11 @@ def rewrite_query(
             out.reasons.append(
                 "Outer join present — reordering would change which rows survive."
             )
+            out.skip = "semantic_safety"
             return out
         if not isinstance(j.this, exp.Table):
             out.reasons.append("A join target is not a plain table.")
+            out.skip = "unsupported_feature"
             return out
 
     if len(original_order) < 2:
@@ -299,19 +318,25 @@ def verify_equivalent(adapter: DatabaseAdapter, original_sql: str, optimized_sql
             "original_rows": len(rows_a), "optimized_rows": len(rows_b),
             "note": f"Result sets exceed the {row_cap}-row verification cap; equivalence not verified.",
         }
+    from .sql_rewrite.verify import order_check
     same_cols = [c.lower() for c in cols_a] == [c.lower() for c in cols_b]
-    equal = same_cols and _canon(rows_a) == _canon(rows_b)
+    same_bag = same_cols and _canon(rows_a) == _canon(rows_b)
+    order_ok, order_note = order_check(adapter, original_sql, optimized_sql, rows_a, rows_b) if same_bag else (True, "")
+    equal = same_bag and order_ok
     return {
         "checked": True,
         "equal": equal,
         "original_rows": len(rows_a),
         "optimized_rows": len(rows_b),
         "columns_match": same_cols,
+        "row_order_identical": same_bag and list(rows_a) == list(rows_b),
+        "order": order_note,
         "note": (
-            "Both queries returned the same columns and the same multiset of rows on this "
-            "database (row order is not compared). This is evidence for this data, not a proof "
-            "of equivalence on every possible database." if equal
-            else "Results differ — the rewrite was rejected."
+            "Both queries returned the same columns and the same multiset of rows on this database "
+            f"(duplicates and NULLs counted; order: {order_note}). This is evidence for this data, not a "
+            "proof of equivalence on every possible database." if equal
+            else ("Results differ — the rewrite was rejected." if not same_bag
+                  else f"Same rows, but {order_note} — the rewrite was rejected.")
         ),
     }
 
@@ -324,9 +349,12 @@ def _summary(samples: list[float], rows: int, warmup: int) -> dict:
         "label": "Application Benchmark",
         "note": "Wall-clock execution time - NOT an optimizer cost value. Interleaved with the other "
                 "query in a randomised order each round.",
+        "cache": f"warm: {warmup} warm-up run(s) of each query first; the OS file cache and the engine's "
+                 "page cache are not cleared between runs",
         "warmup_runs": warmup, "measured_runs": len(samples), "rows_returned": rows,
         "min_ms": round(xs[0], 4), "max_ms": round(xs[-1], 4), "avg_ms": round(sum(xs) / len(xs), 4),
         "median_ms": round(st.median(xs), 4), "p95_ms": round(p95, 4),
+        "stdev_ms": round(st.stdev(xs), 4) if len(xs) > 1 else 0.0,
         "samples_ms": [round(x, 4) for x in samples],
     }
 

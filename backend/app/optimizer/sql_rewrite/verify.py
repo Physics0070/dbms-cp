@@ -16,7 +16,87 @@ import random
 import sqlite3
 from collections import Counter
 
+import sqlglot
 from sqlglot import exp
+
+# Functions whose value can change between two executions of the same statement. A query that
+# uses them has no single correct result to compare, so it is never rewritten.
+NONDETERMINISTIC = {"random", "rand", "randomblob", "uuid", "gen_random_uuid", "now", "current_timestamp",
+                    "current_date", "current_time", "localtimestamp", "localtime", "clock_timestamp",
+                    "statement_timestamp", "transaction_timestamp", "changes", "total_changes",
+                    "last_insert_rowid", "setseed", "sysdate", "unix_timestamp", "uuid_short"}
+
+
+def nondeterministic(sql_or_ast, dialect=None) -> list[str]:
+    """Names of nondeterministic functions (and SQLite's 'now' modifier) used by the statement."""
+    ast = sql_or_ast if isinstance(sql_or_ast, exp.Expression) else sqlglot.parse_one(sql_or_ast, read=dialect)
+    found = []
+    for f in ast.find_all(exp.Func):
+        name = (f.name if isinstance(f, exp.Anonymous) else f.sql_name()).lower()
+        if name in NONDETERMINISTIC:
+            found.append(name.upper())
+        elif any(isinstance(a, exp.Literal) and a.is_string and a.this.lower() == "now" for a in f.iter_expressions()):
+            found.append(f"{name.upper()}('now')")
+    return list(dict.fromkeys(found))
+
+
+def _with_sort_keys(sql: str, dialect):
+    """The statement with its ORDER BY expressions appended as output columns, or None when that
+    would change its meaning (set operations) or the keys cannot be resolved. Under DISTINCT the caller
+    checks that the extra columns did not split any row."""
+    ast = sqlglot.parse_one(sql, read=dialect)
+    order = ast.args.get("order")
+    if not isinstance(ast, exp.Select) or order is None:
+        return None
+    ast = ast.copy()
+    items = list(ast.expressions)
+    aliases = {e.alias.lower(): e.this for e in items if isinstance(e, exp.Alias)}
+    keys = []
+    for o in ast.args["order"].expressions:
+        k = o.this
+        if isinstance(k, exp.Literal) and k.is_int:                    # ORDER BY 2
+            n = int(k.this)
+            if not 1 <= n <= len(items):
+                return None
+            k = items[n - 1].this if isinstance(items[n - 1], exp.Alias) else items[n - 1]
+        elif isinstance(k, exp.Column) and not k.table and k.name.lower() in aliases:
+            k = aliases[k.name.lower()]                                 # ORDER BY output alias
+        keys.append(k.copy())
+    for i, k in enumerate(keys):
+        ast.select(exp.alias_(k, f"__qp_sort_key_{i}"), copy=False)
+    return ast.sql(dialect=dialect), len(keys)
+
+
+def order_check(adapter, original: str, candidate: str, ra, rb) -> tuple[bool, str]:
+    """Row order is part of the result only under a top-level ORDER BY, and rows with equal sort keys
+    may come back in any order (SQL allows it). When the two sequences differ, both statements are
+    re-run with their sort keys as extra columns: the sequence of keys must be identical and every row
+    must carry the same keys in both (ties at a LIMIT cut therefore fail). Anything that cannot be
+    checked this way is rejected."""
+    if list(ra) == list(rb):
+        return True, "rows came back in the same order"
+    dialect = getattr(adapter, "dialect", None)
+    try:
+        if sqlglot.parse_one(original, read=dialect).args.get("order") is None:
+            return True, "the original has no ORDER BY, so row order is not part of its result"
+        ka, kb = _with_sort_keys(original, dialect), _with_sort_keys(candidate, dialect)
+        if ka is None or kb is None or kb[1] < ka[1]:      # a candidate may add tie-breakers, not drop keys
+            return False, "row order differs and the sort keys could not be compared"
+        _, xa = adapter.execute_readonly(ka[0])
+        _, xb = adapter.execute_readonly(kb[0])
+    except Exception as e:
+        return False, f"row order differs and the sort keys could not be compared ({e})"
+    if len(xa) != len(ra) or len(xb) != len(rb):     # DISTINCT split rows: keys not determined by the output
+        return False, "row order differs and the sort keys are not determined by the output columns"
+    na, nb = ka[1], kb[1]
+    split_a = [(tuple(_norm(v) for v in r[:-na]), tuple(_norm(v) for v in r[-na:])) for r in xa]
+    split_b = [(tuple(_norm(v) for v in r[:len(r) - nb]),
+                tuple(_norm(v) for v in r[len(r) - nb:len(r) - nb + na])) for r in xb]
+    same_keys = [k for _, k in split_a] == [k for _, k in split_b]
+    same_rows_and_keys = Counter(split_a) == Counter(split_b)
+    if not (same_keys and same_rows_and_keys):
+        return False, "row order differs: the rows are not in the same sort-key order"
+    return True, "same sort-key order; rows tied on every ORDER BY key are in a different order, which SQL allows"
 
 
 def _norm(v):
@@ -47,9 +127,10 @@ def verify_connected(adapter, original: str, candidate: str, row_cap: int) -> di
         return {"checked": False, "equal": False, "original_rows": len(ra), "optimized_rows": len(rb),
                 "note": f"Result sets exceed the {row_cap}-row verification cap; equivalence not verified."}
     ok, why = _compare(ca, ra, cb, rb)
-    return {"checked": True, "equal": ok, "original_rows": len(ra), "optimized_rows": len(rb),
+    order_ok, order_note = order_check(adapter, original, candidate, ra, rb) if ok else (True, "")
+    return {"checked": True, "equal": ok and order_ok, "original_rows": len(ra), "optimized_rows": len(rb),
             "columns_match": list(ca) == list(cb), "row_order_identical": ok and list(ra) == list(rb),
-            "note": "" if ok else why}
+            "order": order_note, "note": why if not ok else ("" if order_ok else order_note)}
 
 
 # ------------------------------------------------------------------ adversarial data

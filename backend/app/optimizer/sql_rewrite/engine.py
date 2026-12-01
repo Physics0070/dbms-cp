@@ -21,6 +21,8 @@ from typing import Optional
 import sqlglot
 from sqlglot import exp
 
+from .verify import nondeterministic
+
 from ...config import get_settings
 from . import rules
 from .common import Ctx, Unsupported, qualify
@@ -189,6 +191,13 @@ class Engine:
         prep_changes: list = []
         try:
             original = sqlglot.parse_one(_strip(sql), read=self.dialect)
+            nd = nondeterministic(original)
+            if nd:
+                out["skip"] = "semantic_safety"
+                out["rejections"] = [{"name": "Rewrite engine", "reason":
+                    f"not rewritten for semantic safety: {', '.join(nd)} can return a different value on "
+                    "every execution, so no rewrite can be checked against the original."}]
+                return out
             original, prep_changes = inline_ctes(original)
             leaves = set_operation_leaves(original)
             for leaf in leaves:
