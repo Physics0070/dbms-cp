@@ -116,6 +116,7 @@ class JoinOptimizer:
             "join methods were chosen.",
             self.aliases,
             {"strategy": "fixed written order", "orders_enumerated": 1, "candidates_returned": 1,
+             **_counts(1, [selected], [selected]),
              "pruned": ["join reordering disabled: the query contains an outer join"]},
         )
 
@@ -167,6 +168,7 @@ class JoinOptimizer:
             considered, reason, self.aliases,
             {"strategy": "enumerate every left-deep order of the join graph",
              "orders_enumerated": considered, "candidates_returned": len(trimmed),
+             **_counts(considered, candidates, trimmed),
              "candidates_capped": len(candidates) > len(trimmed), "pruned": pruned},
         )
 
@@ -216,6 +218,7 @@ class JoinOptimizer:
             states, reason, self.aliases,
             {"strategy": "dynamic programming over relation subsets, best plan per subset",
              "orders_enumerated": states, "candidates_returned": 1,
+             **_counts(states, [selected], [selected]),
              "pruned": ["only the cheapest plan per relation subset is kept (no interesting orders)",
                         "bushy join trees are not enumerated (left-deep only)",
                         "subsets reachable only through a cross product are skipped when possible"]},
@@ -226,7 +229,7 @@ class JoinOptimizer:
         join_ops = [o for o in ops if "Join" in o]
         parts = [
             f"Selected plan has the lowest total cost ({round(selected.plan.cumulative_cost, 2)})",
-            f"among {len(candidates)} candidate(s).",
+            f"among {len(candidates)} costed plan(s).",
         ]
         if selected.join_order and len(selected.join_order) > 1:
             parts.append(f"Join order: {' ⋈ '.join(selected.join_order)}.")
@@ -245,6 +248,15 @@ class JoinOptimizer:
         elif len(candidates) > 1:
             parts.append("Multiple candidates tie at this cost (symmetric join order).")
         return " ".join(parts)
+
+
+def _counts(enumerated: int, evaluated: list, displayed: list) -> dict:
+    """Each population named separately, so a message never mixes them up."""
+    def key(c):
+        return (round(c.plan.cumulative_cost, 6), tuple(c.plan.operators()))
+    return {"join_orders_enumerated": enumerated, "plans_evaluated": len(evaluated),
+            "plans_pruned": len(evaluated) - len(displayed),
+            "distinct_retained": len({key(c) for c in displayed}), "displayed": len(displayed)}
 
 
 def _pct(delta: float, base: float) -> float:

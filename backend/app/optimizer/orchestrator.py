@@ -7,6 +7,7 @@ index advisor -> (structured payload for the AI copilot).
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Optional
 
@@ -21,6 +22,10 @@ from .physical_plans import PhysicalPlanner
 from .rewriter import compare_benchmarks, interleaved_benchmark, rewrite_query, verify_equivalent
 from .sql_rewrite import rewrite_sql
 from .statistics import StatisticsProvider
+from .qerror import q_error
+from .virtual import prepare
+from .safety import validate_readonly
+import sqlglot
 from .transformations import LogicalOptimizer
 
 
@@ -54,10 +59,7 @@ def _engine_report(adapter, parsed, eng: dict, logical: dict, original_benchmark
         "rewrite_timings_ms": eng["timings_ms"],
         "rewrite_engine": "sql_rewrite",
     }
-    try:
-        report["engine_plan"] = [s["detail"] for s in parse_explain_query_plan(adapter.explain_query(eng["sql"]))["steps"]]
-    except Exception:  # pragma: no cover
-        pass
+    _native_plans(adapter, report, parsed.sql, eng["sql"])
     if run_benchmark:
         try:
             report["benchmark"] = compare_benchmarks(*interleaved_benchmark(adapter, parsed.sql, eng["sql"]))
@@ -94,10 +96,72 @@ def build_optimized_query(
         report["rewrite_timings_ms"] = eng.get("timings_ms", {})
         if eng["status"] in ("rejected", "unverified") and report["status"] in ("unsupported", "no_change"):
             report["status"] = eng["status"]
+        if eng.get("skip"):
+            report["skip"] = report.get("skip") or eng["skip"]
         elif eng["status"] == "no_change" and report["status"] == "unsupported":
             report["status"] = "no_change"      # the engine analysed it and found nothing cheaper
             report["rejected_sql"] = eng.get("rejected_sql")
     return report
+
+
+def _with_spread(b: dict) -> dict:
+    """Every engine's benchmark reports the same statistics (adapters differ in what they add)."""
+    xs = sorted(b.get("samples_ms") or [])
+    if xs and "stdev_ms" not in b:
+        import statistics
+        b["stdev_ms"] = round(statistics.stdev(xs), 4) if len(xs) > 1 else 0.0
+        b["p95_ms"] = round(xs[max(0, math.ceil(0.95 * len(xs)) - 1)], 4)
+    b.setdefault("cache", f"warm: {b.get('warmup_runs', 0)} warm-up run(s) first; the OS file cache and the "
+                          "engine's page cache are not cleared between runs")
+    return b
+
+
+def _native_plans(adapter, report: dict, original_sql: str, rewritten_sql: str) -> None:
+    """The engine's own EXPLAIN for both statements, kept apart from QueryPilot's modelled plan."""
+    for key, q in (("original_engine_plan", original_sql), ("engine_plan", rewritten_sql)):
+        try:
+            report[key] = [s["detail"] for s in parse_explain_query_plan(adapter.explain_query(q))["steps"]]
+        except Exception as e:
+            report[key] = None
+            report.setdefault("engine_plan_errors", []).append(f"{key}: {e}")
+
+
+VERDICTS = {
+    "rewrite_measured_faster": "Rewrite measured faster",
+    "original_measured_faster": "Original measured faster",
+    "no_clear_difference": "No clear difference measured",
+    "rewrite_estimated_cheaper": "Rewrite estimated cheaper (not measured)",
+    "original_lowest_estimated_cost": "Original has the lowest estimated cost among evaluated candidates",
+    "rewrite_skipped_semantic_safety": "Rewrite skipped for semantic safety",
+    "unsupported_feature": "Unsupported feature",
+    "equivalence_failed": "Equivalence check failed",
+    "equivalence_incomplete": "Equivalence not verified (incomplete)",
+    "benchmark_unavailable": "Benchmark unavailable",
+    "optimization_failed": "Optimization failed",
+}
+
+
+def verdict_of(report: dict) -> str:
+    """One state per outcome. A skipped rewrite is never reported as 'already optimal'."""
+    st, b = report.get("status"), report.get("benchmark")
+    if st == "rewritten":
+        if not b:
+            return "rewrite_estimated_cheaper"
+        if b.get("error"):
+            return "benchmark_unavailable"
+        return {"faster": "rewrite_measured_faster", "slower": "original_measured_faster"}.get(
+            b.get("verdict"), "no_clear_difference")
+    if st == "rejected":
+        return "equivalence_failed"
+    if st == "unverified":
+        return "equivalence_incomplete"
+    if st == "error":
+        return "optimization_failed"
+    if report.get("skip") == "semantic_safety":
+        return "rewrite_skipped_semantic_safety"
+    if st == "no_change":
+        return "original_lowest_estimated_cost"
+    return "unsupported_feature"
 
 
 def _join_order_report(adapter, parsed, order, schema, logical, original_benchmark, run_benchmark, cfg) -> dict:
@@ -127,6 +191,7 @@ def _join_order_report(adapter, parsed, order, schema, logical, original_benchma
         "equivalence": None,
         "benchmark": None,
         "engine_plan": None,
+        "skip": rw.skip,
     }
     if rw.status != "rewritten":
         return report
@@ -154,10 +219,7 @@ def _join_order_report(adapter, parsed, order, schema, logical, original_benchma
         return report
 
     report["sql"] = rw.sql
-    try:
-        report["engine_plan"] = [s["detail"] for s in parse_explain_query_plan(adapter.explain_query(rw.sql))["steps"]]
-    except Exception:  # pragma: no cover
-        pass
+    _native_plans(adapter, report, parsed.sql, rw.sql)
     if run_benchmark:
         try:
             report["benchmark"] = compare_benchmarks(*interleaved_benchmark(adapter, parsed.sql, rw.sql))
@@ -183,9 +245,17 @@ def optimize_query(
 
     stats = StatisticsProvider(adapter)
     schema = adapter.get_schema()
+    # CTEs and FROM subqueries become estimated virtual relations for the analysis; execution,
+    # EXPLAIN, verification and rewriting keep using the original SQL
+    validate_readonly(sql)          # before anything parses or estimates the statement
+    prep = prepare(sql, schema, stats, adapter.dialect)
+    schema = prep.schema
     lap("schema")
 
-    parsed = parse_query(sql, schema, adapter.dialect)
+    parsed = parse_query(prep.sql, schema, adapter.dialect)
+    if prep.has_virtual:
+        parsed.sql = sql
+        parsed.ast = sqlglot.parse_one(sql, read=adapter.dialect)
     lap("parse")
 
     # cardinality annotation over the logical tree (first use of statistics: a cold
@@ -231,7 +301,7 @@ def optimize_query(
             benchmark = {**ab["original"], "source": "original side of the interleaved A/B run with the rewrite"}
         else:
             try:
-                benchmark = adapter.benchmark_query(sql)
+                benchmark = _with_spread(adapter.benchmark_query(sql))
             except Exception as e:  # pragma: no cover
                 benchmark = {"error": str(e)}
     lap("benchmark_execution")
@@ -250,6 +320,18 @@ def optimize_query(
     executes = ("engine_explain", "benchmark_execution", "rewrite_verify_and_benchmark")
     overhead_ms = round(sum(v for k, v in timings.items() if k not in executes), 3)
 
+    optimized_query["verdict"] = verdict_of(optimized_query)
+    optimized_query["verdict_label"] = VERDICTS[optimized_query["verdict"]]
+    ab = optimized_query.get("benchmark") or {}
+    if ab.get("original") and ab.get("optimized"):
+        saved = ab["original"]["median_ms"] - ab["optimized"]["median_ms"]
+        # only meaningful when the rewrite is measurably faster: otherwise it never pays back
+        ab["break_even_executions"] = (math.ceil(overhead_ms / saved)
+                                       if saved > 0 and ab.get("verdict") == "faster" else None)
+        ab["break_even_note"] = ("executions of the rewrite needed to repay the optimizer's own analysis time "
+                                 f"({overhead_ms} ms)" if ab["break_even_executions"] else
+                                 "not computed: the rewrite is not measurably faster")
+
     # Estimate vs the row count the engine actually returned (never substituted into the plan).
     feedback = None
     if benchmark and not benchmark.get("error") and benchmark.get("rows_returned") is not None:
@@ -257,8 +339,9 @@ def optimize_query(
         feedback = {
             "estimated_rows": est,
             "actual_rows": act,
-            "q_error": round(max(max(est, 1) / max(act, 1), max(act, 1) / max(est, 1)), 3),
-            "note": "q-error = max(est/actual, actual/est); 1.0 is a perfect estimate.",
+            "q_error": round(q_error(est, act), 3),
+            "note": "q-error = max(est/actual, actual/est) with both floored at 1 row (an empty result "
+                    "estimated as empty is 1.0); 1.0 is a perfect estimate.",
         }
 
     return {
@@ -266,6 +349,8 @@ def optimize_query(
         "optimizer_version": get_settings().optimizer_version,
         "database_backend": getattr(adapter, "backend_name", "SQLite"),
         "statistics_source": "Computed from the connected database",
+        "virtual_relations": prep.virtual,     # CTEs / FROM subqueries, with estimated rows
+        "analysis_notes": prep.notes,
         "optimization_time_ms": elapsed_ms,
         # Optional breakdown: optimization_time_ms is the whole pipeline, which includes
         # running the query (benchmark, equivalence check). optimizer_overhead_ms excludes them.
