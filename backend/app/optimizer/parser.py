@@ -220,9 +220,29 @@ def _parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str
     first_real, first_alias = from_tables[0]
     node: RANode = Scan(first_real, first_alias)
 
-    # comma-separated additional FROM tables -> cross joins
+    # WHERE conjuncts that are equi-join predicates between two tables (comma-join style). They
+    # are attached to the inner/cross join that first connects their tables; OR / NOT conditions,
+    # and anything touching a table that an outer join can NULL-extend, stay in WHERE.
+    where_conj_all = flatten_conjuncts(where_pred)
+    outer_side = {a for _, a, _, jt in join_nodes if jt in ("LEFT", "FULL")}
+    if any(jt in ("RIGHT", "FULL") for _, _, _, jt in join_nodes):
+        outer_side |= {a for _, a in from_tables} | {a for _, a, _, _ in join_nodes}
+    movable = [p for p in where_conj_all
+               if isinstance(p, Comparison) and p.is_join_predicate and p.op == "="
+               and not (p.tables() & outer_side)]
+    moved: list = []
+
+    def take(built: set, alias: str) -> list:
+        got = [p for p in movable if p not in moved and alias in p.tables() and p.tables() <= built | {alias}]
+        moved.extend(got)
+        return got
+
+    built = {from_tables[0][1]}
+    # comma-separated additional FROM tables -> inner joins on their WHERE predicates (else cross)
     for real, alias in from_tables[1:]:
-        node = Join(node, Scan(real, alias), None, "CROSS")
+        conds = take(built, alias)
+        node = Join(node, Scan(real, alias), combine_conjuncts(conds), "INNER" if conds else "CROSS")
+        built.add(alias)
 
     join_conditions: list[Comparison] = []
     on_local: list[Predicate] = []
@@ -236,6 +256,12 @@ def _parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str
         if on_exp is not None and hasattr(exp, "On") and isinstance(on_exp, getattr(exp, "On")):
             on_exp = on_exp.this
         cond = _convert_predicate(on_exp, ctx) if on_exp is not None else None
+        if join_type in ("INNER", "CROSS"):
+            extra = take(built, alias)
+            if extra:
+                cond = combine_conjuncts(flatten_conjuncts(cond) + extra)
+                if join_type == "CROSS":
+                    join_type = "INNER"       # a cross join filtered on a join predicate is an inner join
         for c in flatten_conjuncts(cond):
             t = c.tables()
             if isinstance(c, Comparison) and c.is_join_predicate:
@@ -255,6 +281,7 @@ def _parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str
         elif join_type == "FULL":
             nullable |= set(seen) | {alias}
         seen.append(alias)
+        built.add(alias)
         join_types[alias] = join_type
         node = Join(node, Scan(real, alias), cond, join_type)
 
@@ -263,8 +290,9 @@ def _parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str
         if isinstance(p, Comparison) and p.is_join_predicate:
             join_conditions.append(p)
 
-    if where_pred is not None:
-        node = Selection(where_pred, node)
+    remaining = [p for p in where_conj_all if p not in moved]
+    if remaining:
+        node = Selection(combine_conjuncts(remaining), node)
 
     # ---- GROUP BY / aggregates ---------------------------------------------
     group_cols: list[str] = []

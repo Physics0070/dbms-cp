@@ -258,6 +258,14 @@ class SelectivityEstimator:
     def _estimate_comparison(self, pred: Comparison) -> SelectivityEstimate:
         # Join predicates are handled by the cardinality/join model, not here.
         if pred.is_join_predicate:
+            if pred.op == "=" and isinstance(pred.right, ColumnRef):
+                a, b = self._col_stats(pred.left), self._col_stats(pred.right)
+                if a is not None and b is not None and (a.distinct_count or b.distinct_count):
+                    return SelectivityEstimate(
+                        1.0 / max(a.distinct_count or 1, b.distinct_count or 1, 1),
+                        "equi-join predicate 1/max(distinct)",
+                        ["containment of join-key values"],
+                        {"distinct_left": a.distinct_count, "distinct_right": b.distinct_count})
             return SelectivityEstimate(
                 self.cfg.default_join_selectivity,
                 "join-predicate",
