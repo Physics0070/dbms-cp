@@ -113,6 +113,11 @@ class DatabaseAdapter(ABC):
     # sqlglot dialect used to parse and emit SQL for this engine.
     dialect: str = "sqlite"
 
+    def sample_sql(self, table: str, k: int):
+        """A SELECT returning roughly `k` representative rows of `table`, or None when this engine
+        has no cheap sampling. Used for sampled statistics and sample-based selectivity."""
+        return None
+
     # Keys are fixed so the UI can rely on them. A flag is True only when the adapter really
     # implements the operation; subclasses override with their own truthful values.
     CAPABILITY_KEYS = (

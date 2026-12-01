@@ -4,12 +4,14 @@ import { TopBar } from "./components/TopBar";
 import { StatusBar } from "./components/StatusBar";
 import { TokenGate } from "./components/TokenGate";
 import Workspace from "./pages/Workspace";
-import SchemaExplorer from "./pages/SchemaExplorer";
-import Statistics from "./pages/Statistics";
-import History from "./pages/History";
-import Workload from "./pages/Workload";
-import IndexLab from "./pages/IndexLab";
-import Lab from "./pages/Lab";
+
+// Pages other than the workspace load on first visit (route-level code splitting).
+const SchemaExplorer = lazy(() => import("./pages/SchemaExplorer"));
+const Statistics = lazy(() => import("./pages/Statistics"));
+const History = lazy(() => import("./pages/History"));
+const Workload = lazy(() => import("./pages/Workload"));
+const IndexLab = lazy(() => import("./pages/IndexLab"));
+const Lab = lazy(() => import("./pages/Lab"));
 
 const Landing = lazy(() => import("./landing/Landing"));
 
@@ -62,6 +64,7 @@ function Workbench() {
       </nav>
 
       <main className="min-w-0 flex-1 overflow-y-auto">
+        <Suspense fallback={<div className="p-6 font-mono text-2xs text-faint">Loading…</div>}>
         <Routes>
           <Route index element={<Workspace />} />
           <Route path="schema" element={<Page><SchemaExplorer /></Page>} />
@@ -71,6 +74,7 @@ function Workbench() {
           <Route path="lab" element={<Page><Lab /></Page>} />
           <Route path="history" element={<Page><History /></Page>} />
         </Routes>
+        </Suspense>
       </main>
       <StatusBar />
     </div>

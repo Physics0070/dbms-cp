@@ -35,11 +35,66 @@ function TableNode({ data }: NodeProps<TableData>) {
 }
 const nodeTypes = { table: TableNode };
 
-/** Grid layout, most-connected tables first so hubs sit at the top-left. */
-function layout(tables: TableSchema[], degree: Map<string, number>) {
-  const sorted = [...tables].sort((a, b) => (degree.get(b.name) ?? 0) - (degree.get(a.name) ?? 0) || a.name.localeCompare(b.name));
-  const cols = Math.max(1, Math.ceil(Math.sqrt(sorted.length)));
-  return new Map(sorted.map((t, i) => [t.name, { x: (i % cols) * 300, y: Math.floor(i / cols) * 210 }]));
+const COL_W = 300, ROW_H = 210, MAX_PER_COL = 8;
+
+/**
+ * Layered layout so foreign-key edges flow left to right: a table sits left of every table it
+ * references (column = longest FK chain from it to a table that references nothing). Within a
+ * column, tables are ordered by the average position of their neighbours (a few barycentre sweeps)
+ * to cut edge crossings; tall columns wrap into extra sub-columns. Tables without any FK go in a
+ * compact grid underneath.
+ */
+function layout(tables: TableSchema[], rels: SchemaResponse["relationships"]) {
+  const out = new Map<string, Set<string>>(), nb = new Map<string, Set<string>>();
+  const add = (m: Map<string, Set<string>>, a: string, b: string) => (m.get(a) ?? m.set(a, new Set()).get(a)!).add(b);
+  for (const r of rels) {
+    if (r.from_table === r.to_table) continue;                     // self-references don't affect columns
+    add(out, r.from_table, r.to_table);
+    add(nb, r.from_table, r.to_table); add(nb, r.to_table, r.from_table);
+  }
+  const depth = new Map<string, number>(), onPath = new Set<string>();
+  const d = (t: string): number => {
+    if (depth.has(t)) return depth.get(t)!;
+    if (onPath.has(t)) return 0;                                    // FK cycle: break it here
+    onPath.add(t);
+    let v = 0;
+    for (const p of out.get(t) ?? []) v = Math.max(v, d(p) + 1);
+    onPath.delete(t);
+    depth.set(t, v);
+    return v;
+  };
+  const names = tables.map((t) => t.name).sort((a, b) => a.localeCompare(b));
+  const linked = names.filter((n) => nb.has(n)), isolated = names.filter((n) => !nb.has(n));
+  const maxD = Math.max(0, ...linked.map(d));
+  const layers: string[][] = Array.from({ length: maxD + 1 }, () => []);
+  for (const n of linked) layers[maxD - d(n)].push(n);
+
+  const rank = new Map<string, number>();
+  const index = () => layers.forEach((l) => l.forEach((n, i) => rank.set(n, i / Math.max(1, l.length - 1))));
+  index();
+  for (let sweep = 0; sweep < 6; sweep++) {
+    for (const l of sweep % 2 ? [...layers].reverse() : layers) {
+      const bary = (n: string) => {
+        const ps = [...(nb.get(n) ?? [])].map((m) => rank.get(m)!).filter((x) => x !== undefined);
+        return ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : rank.get(n)!;
+      };
+      l.sort((a, b) => bary(a) - bary(b) || a.localeCompare(b));
+      index();
+    }
+  }
+
+  const pos = new Map<string, { x: number; y: number }>();
+  let x = 0, tallest = 0;
+  for (const l of layers) {
+    const sub = Math.max(1, Math.ceil(l.length / MAX_PER_COL));
+    l.forEach((n, i) => pos.set(n, { x: x + (i % sub) * COL_W, y: Math.floor(i / sub) * ROW_H }));
+    tallest = Math.max(tallest, Math.ceil(l.length / sub));
+    x += sub * COL_W + 60;
+  }
+  const cols = Math.max(1, Math.min(Math.ceil(Math.sqrt(isolated.length)), Math.max(1, Math.round(x / COL_W))));
+  const top = linked.length ? tallest * ROW_H + 80 : 0;
+  isolated.forEach((n, i) => pos.set(n, { x: (i % cols) * COL_W, y: top + Math.floor(i / cols) * ROW_H }));
+  return pos;
 }
 
 // SVG marker/minimap fills do not reliably resolve var(), so read the live token values.
@@ -53,14 +108,13 @@ function Graph({ schema }: { schema: SchemaResponse }) {
   const { fitView } = useReactFlow();
 
   const { positions, neighbours } = useMemo(() => {
-    const degree = new Map<string, number>(), nb = new Map<string, Set<string>>();
+    const nb = new Map<string, Set<string>>();
     for (const r of schema.relationships) {
       for (const [a, b] of [[r.from_table, r.to_table], [r.to_table, r.from_table]]) {
-        degree.set(a, (degree.get(a) ?? 0) + 1);
         (nb.get(a) ?? nb.set(a, new Set()).get(a)!).add(b);
       }
     }
-    return { positions: layout(schema.tables, degree), neighbours: nb };
+    return { positions: layout(schema.tables, schema.relationships), neighbours: nb };
   }, [schema]);
 
   const visible = useMemo(() => {

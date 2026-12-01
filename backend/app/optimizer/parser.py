@@ -5,6 +5,7 @@ whatever schema the :class:`DatabaseAdapter` reports.
 """
 from __future__ import annotations
 
+import contextvars
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -154,7 +155,24 @@ class QueryContext:
         return self.alias_to_table.get(alias)
 
 
+# Dialect of the query being parsed: SQL fragments the parser emits (subquery text that is
+# re-parsed for estimation, labels, opaque predicates) are written in that dialect.
+_DIALECT: contextvars.ContextVar = contextvars.ContextVar("querypilot_dialect", default=None)
+
+
+def _dialect():
+    return _DIALECT.get()
+
+
 def parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str] = None) -> ParsedQuery:
+    token = _DIALECT.set(dialect)
+    try:
+        return _parse_query(sql, schema, dialect)
+    finally:
+        _DIALECT.reset(token)
+
+
+def _parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str] = None) -> ParsedQuery:
     root = validate_readonly(sql, dialect)
     select = root.this if isinstance(root, exp.With) else root
     if not isinstance(select, exp.Select):
@@ -265,7 +283,7 @@ def parse_query(sql: str, schema: dict[str, TableSchema], dialect: Optional[str]
         node = Aggregate(group_cols, aggregates, node)
 
     having_exp = select.args.get("having")
-    having_text = having_exp.this.sql() if having_exp is not None else None
+    having_text = having_exp.this.sql(dialect=_dialect()) if having_exp is not None else None
     if having_text:
         node = Selection(UnknownPredicate(having_text), node)
 
@@ -416,10 +434,20 @@ def _convert_operand(e: exp.Expression, ctx: QueryContext) -> Operand:
             return Literal(a.value + b.value if isinstance(e, exp.Add) else
                            a.value - b.value if isinstance(e, exp.Sub) else a.value * b.value)
     # fallback: treat as opaque literal (its SQL text)
-    return Literal(e.sql())
+    return Literal(e.sql(dialect=_dialect()))
 
 
 def _convert_predicate(e: Optional[exp.Expression], ctx: QueryContext) -> Predicate:
+    p = _convert_predicate_inner(e, ctx)
+    if e is not None and getattr(p, "source_sql", None) is None:
+        try:
+            p.source_sql = e.sql(dialect=_dialect())          # the predicate as written, for sampling
+        except Exception:
+            pass
+    return p
+
+
+def _convert_predicate_inner(e: Optional[exp.Expression], ctx: QueryContext) -> Predicate:
     if e is None:
         return TruePredicate()
     if isinstance(e, exp.Paren):
@@ -439,13 +467,13 @@ def _convert_predicate(e: Optional[exp.Expression], ctx: QueryContext) -> Predic
                 # normalise '5 = x' to 'x = 5'
                 flipped = {">": "<", "<": ">", ">=": "<=", "<=": ">="}.get(op, op)
                 return Comparison(right, flipped, left)
-            return UnknownPredicate(e.sql())
+            return UnknownPredicate(e.sql(dialect=_dialect()))
     if isinstance(e, exp.Is):
         col = _convert_operand(e.this, ctx)
         if isinstance(col, ColumnRef):
             negated = isinstance(e.expression, exp.Not)
             return NullCheck(col, negated=negated)
-        return UnknownPredicate(e.sql())
+        return UnknownPredicate(e.sql(dialect=_dialect()))
     if isinstance(e, exp.Exists):
         return _subquery_predicate("exists", False, None, e.this, ctx)
     if isinstance(e, exp.In) and e.args.get("query") is not None:
@@ -460,40 +488,40 @@ def _convert_predicate(e: Optional[exp.Expression], ctx: QueryContext) -> Predic
             col = _convert_operand(inner.this, ctx)
             if isinstance(col, ColumnRef):
                 return NullCheck(col, negated=True)
-        return UnknownPredicate(e.sql())
+        return UnknownPredicate(e.sql(dialect=_dialect()))
     if isinstance(e, exp.Between):
         col = _convert_operand(e.this, ctx)
         low = _convert_operand(e.args["low"], ctx)
         high = _convert_operand(e.args["high"], ctx)
         if isinstance(col, ColumnRef) and isinstance(low, Literal) and isinstance(high, Literal):
             return Between(col, low, high)
-        return UnknownPredicate(e.sql())
+        return UnknownPredicate(e.sql(dialect=_dialect()))
     if isinstance(e, exp.In):
         col = _convert_operand(e.this, ctx)
         vals = [_convert_operand(v, ctx) for v in (e.expressions or [])]
         if isinstance(col, ColumnRef) and all(isinstance(v, Literal) for v in vals):
             return InList(col, vals)  # type: ignore[arg-type]
-        return UnknownPredicate(e.sql())
+        return UnknownPredicate(e.sql(dialect=_dialect()))
     if isinstance(e, exp.Like):
         col = _convert_operand(e.this, ctx)
-        pat = e.expression.sql()
+        pat = e.expression.sql(dialect=_dialect())
         if isinstance(col, ColumnRef):
             return Like(col, pat)
-        return UnknownPredicate(e.sql())
-    return UnknownPredicate(e.sql())
+        return UnknownPredicate(e.sql(dialect=_dialect()))
+    return UnknownPredicate(e.sql(dialect=_dialect()))
 
 
 def _subquery_predicate(kind: str, negated: bool, operand, query, ctx: QueryContext) -> Predicate:
     """Analyse one WHERE subquery: its tables, correlation with the outer query, and IN column."""
     inner = query.this if isinstance(query, exp.Subquery) else query
     if not isinstance(inner, exp.Select):
-        return UnknownPredicate(query.sql())
+        return UnknownPredicate(query.sql(dialect=_dialect()))
     inner_tables: dict[str, str] = {}
     from_exp = inner.args.get("from") or inner.args.get("from_")
     sources = ([from_exp.this] if from_exp is not None else []) + [j.this for j in inner.args.get("joins") or []]
     for t in sources:
         if not isinstance(t, exp.Table):
-            return UnknownPredicate(query.sql())   # derived tables inside the subquery: not modelled
+            return UnknownPredicate(query.sql(dialect=_dialect()))   # derived tables inside the subquery: not modelled
         if t.name not in ctx.schema:
             raise SemanticError(f"Unknown table '{t.name}' in subquery.")
         inner_tables[t.alias_or_name] = t.name
@@ -530,7 +558,7 @@ def _subquery_predicate(kind: str, negated: bool, operand, query, ctx: QueryCont
     if kind == "in":
         conv = _convert_operand(operand, ctx)
         if not isinstance(conv, ColumnRef):
-            return UnknownPredicate(query.sql())
+            return UnknownPredicate(query.sql(dialect=_dialect()))
         col_ref = conv
         outer_refs.insert(0, conv)
         proj = inner.expressions[0] if len(inner.expressions) == 1 else None
@@ -539,9 +567,9 @@ def _subquery_predicate(kind: str, negated: bool, operand, query, ctx: QueryCont
             inner_col = (inner_tables[ia], proj.name)
 
     return SubqueryPredicate(
-        kind=kind, negated=negated, subquery_sql=inner.sql(), col=col_ref, inner=inner_col,
+        kind=kind, negated=negated, subquery_sql=inner.sql(dialect=_dialect()), col=col_ref, inner=inner_col,
         correlated=correlated, outer_refs=outer_refs, correlation=correlation,
-        local_sql=local.sql(),
+        local_sql=local.sql(dialect=_dialect()),
     )
 
 
@@ -561,7 +589,7 @@ def _collect_aggregates(select: exp.Select) -> list[str]:
         target = e.this if isinstance(e, exp.Alias) else e
         for node in target.find_all(_AGG_FUNCS):
             if node.find_ancestor(exp.Select) is select:      # skip aggregates inside subqueries
-                aggs.append(node.sql())
+                aggs.append(node.sql(dialect=_dialect()))
     # de-dup preserving order
     seen: set[str] = set()
     out = []
@@ -589,7 +617,7 @@ def _projection_columns(select: exp.Select, ctx: QueryContext) -> tuple[list[str
         elif isinstance(e, exp.Column):
             cols.append(_col_label(e, ctx))
         else:
-            cols.append(e.sql())
+            cols.append(e.sql(dialect=_dialect()))
     return cols, is_star
 
 
@@ -599,4 +627,4 @@ def _col_label(e: exp.Expression, ctx: QueryContext) -> str:
         return ref.key
     if isinstance(e, exp.Alias):
         return e.alias
-    return e.sql()
+    return e.sql(dialect=_dialect())

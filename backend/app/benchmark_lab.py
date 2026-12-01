@@ -11,7 +11,7 @@ import statistics
 from .config import get_settings
 from .database.adapter import DatabaseAdapter
 from .optimizer.orchestrator import optimize_query
-from .optimizer.rewriter import compare_benchmarks, verify_equivalent
+from .optimizer.rewriter import compare_benchmarks, interleaved_benchmark, verify_equivalent
 from .optimizer.safety import validate_readonly
 
 MAX_WARMUP = 10
@@ -55,8 +55,8 @@ def compare(adapter: DatabaseAdapter, baseline_sql: str, candidate_sql: str,
 
     equivalence = verify_equivalent(adapter, baseline_sql, candidate_sql, s.equivalence_row_cap)
     est_base, est_cand = _estimated_cost(adapter, baseline_sql), _estimated_cost(adapter, candidate_sql)
-    base = _timing(adapter.benchmark_query(baseline_sql, warmup=warmup, runs=runs))
-    cand = _timing(adapter.benchmark_query(candidate_sql, warmup=warmup, runs=runs))
+    b, c = interleaved_benchmark(adapter, baseline_sql, candidate_sql, warmup=warmup, runs=runs)
+    base, cand = _timing(b), _timing(c)
 
     cmp = compare_benchmarks(base, cand)
     comparable = bool(equivalence.get("checked") and equivalence.get("equal"))
@@ -64,7 +64,7 @@ def compare(adapter: DatabaseAdapter, baseline_sql: str, candidate_sql: str,
     change = cmp["median_change_pct"] if verdict in ("faster", "slower") else None  # negative = slower
 
     caveats = [
-        "Wall-clock times on one machine, sequential runs: the baseline runs before the candidate, so OS and file caches favour neither fully.",
+        "Wall-clock times on one machine. Both queries are warmed up, then run interleaved in a randomised order each round, so caches and drift affect both alike.",
         f"{warmup} warm-up and {runs} measured runs per query. This is a small sample; the ranges, not a single number, are the evidence.",
         "Estimated cost comes from this tool's cost model and is not a time. It can disagree with the measurement.",
     ]

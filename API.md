@@ -70,7 +70,8 @@ transformations), `explain` (SQLite plan comparison), `optimized_query`, `benchm
   [REWRITE_ENGINE.md](REWRITE_ENGINE.md)) or a join-order change pinned with `CROSS JOIN … ON`, when the
   cost model estimates a gain over the query as written. It is only returned after the database confirms it yields the same columns and the
   same multiset of rows (`equivalence`). When `benchmark` is requested, both queries are timed
-  and `benchmark.verdict` is `faster`/`slower` only if the measured ranges do not overlap,
+  (interleaved: both warmed up, then one run of each per round in a randomised order) and
+  `benchmark.verdict` is `faster`/`slower` only if the measured ranges do not overlap,
   otherwise `indistinguishable`. `estimated` carries cost-model numbers and is labelled as such.
 - `no_change` — the query is already in its best form (reasons given).
 - `unsupported` — outer joins, subqueries, set operations, `LIMIT/OFFSET` or unresolved

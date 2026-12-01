@@ -3,19 +3,19 @@
 ## Limitations vs PostgreSQL (and in general)
 
 **Statistics**
-- No persistent catalog statistics like PostgreSQL's `pg_statistic`/ANALYZE. We compute
-  statistics on demand with SQL aggregates and cache them briefly. This is accurate but
-  costs a scan the first time.
+- Statistics are computed on demand with SQL aggregates (exact) or, above 200k rows, from a sample
+  (distinct counts estimated), and kept on disk until the database file changes. There is no ANALYZE-style
+  background refresh.
 - Histograms are single-column: most-common-values for equality, equi-depth (NTILE, built on
   first use per column) for ranges. No multi-column or cross-column correlation statistics.
 
 **Selectivity & cardinality**
-- Predicates are assumed independent (`AND`/`OR`), which over/under-estimates for
-  correlated columns. The same holds across tables: `orders WHERE customer_id IN (customers
+- Conditions on several columns of one table are measured together on a sample, but conditions
+  across *different* tables are still assumed independent: `orders WHERE customer_id IN (customers
   in one country)` assumes that country's customers order like everyone else (demo DB:
   estimated 164, actual 62).
 - Range selectivity is uniform *inside* a histogram bucket; text ranges take half a bucket.
-- `HAVING` and other unmodelled predicates use a configured default selectivity.
+- `HAVING`, and unmodelled predicates on engines without sampling (MySQL), use a configured default.
 - Semi-/anti-join estimates assume containment of join-key value sets; only the first
   equality correlation of a correlated subquery is used.
 - `LIKE` and any predicate we cannot model precisely fall back to a configured default.
@@ -57,8 +57,8 @@
 
 ## Deployment & product gaps
 
-- **No authentication** on any endpoint. Uploads are accepted from anyone who can reach the
-  server; set `ALLOW_PATH_CONNECT=false` and put it behind your own access control if exposed.
+- Authentication is a single optional shared token (`API_TOKEN`). Connecting by file path is limited to
+  the server's own machine unless the token is set; uploads are accepted from anyone who can reach the server.
 - SQLite, DuckDB, PostgreSQL and MySQL adapters exist (see [DATABASES.md](DATABASES.md)), but
   join-order rewriting is offered only for SQLite: other engines choose their own join order.
 - No saved-investigation/regression lab, plan-vs-plan diff, or workload CSV import in the

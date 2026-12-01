@@ -45,7 +45,7 @@ export async function optimizeExample(page: Page) {
 
 export async function runLabComparison(page: Page) {
   await nav(page, "Lab");
-  await expect(page.getByRole("heading", { name: "Benchmark Lab" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Lab", exact: true })).toBeVisible();
   await expect(page.getByLabel("Baseline SQL")).not.toBeEmpty();
   await page.getByRole("button", { name: "Run comparison" }).click();
   await expect(page.getByText("Uncertainty and limitations")).toBeVisible({ timeout: 60_000 });

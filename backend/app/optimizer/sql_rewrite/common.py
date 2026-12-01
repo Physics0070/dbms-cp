@@ -46,6 +46,7 @@ class Rejection:
 class Ctx:
     schema: dict[str, TableSchema]
     adapter: object = None
+    dialect: str = "sqlite"
     changes: list[Change] = field(default_factory=list)
     rejections: list[Rejection] = field(default_factory=list)
 

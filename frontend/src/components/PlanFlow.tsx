@@ -13,7 +13,7 @@ export const OP_COLORS: Record<string, string> = {
   IndexScan: "#efeadf",
   Filter: "#f0b34a", Selection: "#f0b34a",
   Projection: "#c9c3b5",
-  NestedLoopJoin: "#ff5a1f", IndexNestedLoopJoin: "#ff8a4d",
+  NestedLoopJoin: "#ff5a1f", IndexNestedLoopJoin: "#ff8a4d", AutoIndexNestedLoopJoin: "#ffa66e",
   HashJoin: "#d9d3c4", MergeJoin: "#bdb7a8", Join: "#d9d3c4",
   Aggregate: "#a39e92", Sort: "#b4ae9f",
 };

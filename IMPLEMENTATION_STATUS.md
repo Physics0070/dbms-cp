@@ -60,12 +60,15 @@ limiter and request timeout have known limits (below). Treat it as a strong loca
 
 ## Known issues
 
-- Landing: at 100% scroll the faded plan slightly overlaps the CTA paragraph; the saved mobile
-  screenshot predates the final mobile fix.
-- Browser console shows a 404 on page load (probably favicon; unconfirmed).
-- Request timeout returns 504 but cannot stop a running sync handler; rate limiter is per process and
-  keyed on the direct client IP.
-- The index advisor text still says "SQLite has no hypothetical-index facility" on Postgres.
+- Request timeout returns 504 but cannot stop a running sync handler (SQLite statements are
+  interrupted by `SQLITE_STATEMENT_TIMEOUT_MS`). The rate limiter is per process: behind several
+  workers or instances, rate-limit at the proxy/gateway.
+
+Fixed since the last list: landing-page scene overlapping the chapter copy (the plan now sits right of
+the text on wide screens; narrower screens give the copy its own backdrop); the stale production build
+that served `index.html` for `/favicon.svg` (missing files now return a real 404); the schema graph's
+grid layout (now layered by foreign-key depth with crossing reduction); rate limiting behind reverse
+proxies (`TRUSTED_PROXIES`); the index-advisor wording is engine-specific.
 - Schema graph uses a simple grid layout; large schemas will not look tidy.
 - Equivalence checking is evidence on the connected data, not a proof.
 

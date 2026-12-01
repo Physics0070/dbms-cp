@@ -33,3 +33,7 @@ backend/data/
 frontend/test-results/
 frontend/playwright-report/
 backend/data/
+
+# benchmark artefacts
+*.duckdb
+backend/bench/results/*.log

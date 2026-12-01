@@ -53,26 +53,38 @@ def verify_connected(adapter, original: str, candidate: str, row_cap: int) -> di
 
 
 # ------------------------------------------------------------------ adversarial data
+ADVERSARIAL_ENGINES = ("sqlite", "duckdb")
+
+
 def _ddl(adapter) -> list[tuple[str, str]]:
+    if getattr(adapter, "dialect", "sqlite") == "duckdb":
+        _, rows = adapter.execute_readonly(
+            "SELECT table_name, sql FROM duckdb_tables() WHERE NOT internal AND NOT temporary ORDER BY table_name")
+        return [(r[0], r[1]) for r in rows]
     _, rows = adapter.execute_readonly(
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL "
         "AND name NOT LIKE 'sqlite_%' ORDER BY rowid")
     return [(r[0], r[1]) for r in rows]
 
 
-def _literals(*sqls) -> tuple[list, list]:
+def _literals(*sqls, dialect: str = "sqlite") -> tuple[list, list]:
+    """Literals of the queries plus their neighbours, so every comparison is tested just inside,
+    on and just outside its boundary (x > 5 meets 4, 5 and 6; x = 'a' meets 'a', 'aa' and '')."""
     import sqlglot
     nums, strs = set(), set()
     for s in sqls:
-        for lit in sqlglot.parse_one(s, read="sqlite").find_all(exp.Literal):
+        for lit in sqlglot.parse_one(s, read=dialect).find_all(exp.Literal):
             if lit.is_string:
-                strs.add(lit.this)
+                strs |= {lit.this, lit.this + "a", ""}
             else:
                 try:
                     f = float(lit.this)
-                    nums.add(int(f) if f.is_integer() else f)
                 except ValueError:
-                    pass
+                    continue
+                if f.is_integer():
+                    nums |= {int(f) - 1, int(f), int(f) + 1}
+                else:
+                    nums |= {f - 0.5, f, f + 0.5}
     return sorted(nums, key=float), sorted(strs)
 
 
@@ -101,10 +113,18 @@ def _value(col, rng, nums, strs):
     return rng.choice(["a", "b", "A", "x y", "2023-01-01", "2024-06-30"] + strs)
 
 
-def build_dataset(ddl, schema, seed: int, nums, strs, empty: bool = False) -> sqlite3.Connection:
-    con = sqlite3.connect(":memory:")
-    for _, sql in ddl:
-        con.execute(sql)
+def _connect(engine: str):
+    if engine == "duckdb":
+        import duckdb
+        return duckdb.connect(":memory:")
+    return sqlite3.connect(":memory:")
+
+
+def build_dataset(ddl, schema, seed: int, nums, strs, empty: bool = False, engine: str = "sqlite"):
+    con = _connect(engine)
+    by_name = dict(ddl)
+    for t in _topo(schema, list(by_name)) + [n for n in by_name if n not in schema]:   # referenced tables first
+        con.execute(by_name[t])
     if empty:
         return con
     rng = random.Random(seed)
@@ -139,11 +159,14 @@ def build_dataset(ddl, schema, seed: int, nums, strs, empty: bool = False) -> sq
                             f'VALUES ({", ".join("?" for _ in names)})', [row[c] for c in names])
                 for c in names:
                     keys[t][c].append(row[c])
-            except sqlite3.Error:
+            except Exception:
                 continue                                          # constraint violated: skip the row
         # duplicate a few rows of tables without a primary key
         if not pk and n:
-            con.execute(f'INSERT INTO "{t}" SELECT * FROM "{t}" LIMIT 2')
+            try:
+                con.execute(f'INSERT INTO "{t}" SELECT * FROM "{t}" LIMIT 2')
+            except Exception:
+                pass
     return con
 
 
@@ -153,24 +176,26 @@ def _run(con, sql):
 
 
 def verify_adversarial(adapter, schema, original: str, candidate: str, datasets: int, seed: int = 7) -> dict:
-    if getattr(adapter, "dialect", "sqlite") != "sqlite":
-        return {"datasets": 0, "passed": 0, "failures": [], "note": "adversarial datasets are generated for SQLite only"}
+    engine = getattr(adapter, "dialect", "sqlite")
+    if engine not in ADVERSARIAL_ENGINES:
+        return {"datasets": 0, "passed": 0, "failures": [],
+                "note": f"adversarial datasets are generated in {', '.join(ADVERSARIAL_ENGINES)} only"}
     try:
         ddl = _ddl(adapter)
     except Exception as e:
         return {"datasets": 0, "passed": 0, "failures": [], "note": f"schema DDL unavailable: {e}"}
-    nums, strs = _literals(original, candidate)
+    nums, strs = _literals(original, candidate, dialect=engine)
     passed, failures, informative = 0, [], 0
     for k in range(datasets + 1):
-        con = build_dataset(ddl, schema, seed + k, nums, strs, empty=(k == 0))
+        con = build_dataset(ddl, schema, seed + k, nums, strs, empty=(k == 0), engine=engine)
         try:
             try:
                 a = _run(con, original)
-            except sqlite3.Error as e:
+            except Exception as e:
                 a = ("error", str(e))
             try:
                 b = _run(con, candidate)
-            except sqlite3.Error as e:
+            except Exception as e:
                 b = ("error", str(e))
             if a[0] == "error" or b[0] == "error":
                 if a != b:
@@ -187,7 +212,8 @@ def verify_adversarial(adapter, schema, original: str, candidate: str, datasets:
             con.close()
     return {"datasets": datasets + 1, "passed": passed, "non_empty_results": informative, "failures": failures,
             "note": "dataset 0 has every table empty; the others are small random datasets with NULLs, "
-                    "duplicates, orphan foreign keys and empty tables"}
+                    "duplicates, orphan foreign keys, empty tables, and the query's literals with their "
+                    "neighbours (values just inside and outside every comparison)"}
 
 
 def verify(adapter, schema, original: str, candidate: str, row_cap: int, datasets: int) -> dict:
@@ -196,10 +222,14 @@ def verify(adapter, schema, original: str, candidate: str, row_cap: int, dataset
         {"datasets": 0, "passed": 0, "failures": [], "note": "skipped: results already differ on the connected database"}
     all_ok = conn.get("checked") and conn.get("equal") and not adv["failures"]
     n = adv["datasets"]
-    if all_ok:
+    if all_ok and n:
         note = (f"Same column names, column order and multiset of rows (duplicates and NULLs counted) on the "
                 f"connected database and on {adv['passed']} of {n} generated adversarial datasets. This is "
                 "evidence for these databases, not a proof of equivalence on every possible database.")
+    elif all_ok:
+        note = ("Same column names, column order and multiset of rows (duplicates and NULLs counted) on the "
+                "connected database only: generated adversarial datasets are built for SQLite and DuckDB, so "
+                "this engine gets weaker evidence. Not a proof of equivalence on every possible database.")
     elif conn.get("checked") and conn.get("equal"):
         note = "Equal on the connected database but different on a generated dataset: " + adv["failures"][0]["reason"]
     else:

@@ -13,6 +13,11 @@ session cannot modify the database it inspects.
 """
 from __future__ import annotations
 
+import contextvars
+import hashlib
+import json
+import math
+import random
 import sqlite3
 import statistics as _stats
 import threading
@@ -36,7 +41,25 @@ _SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 class QueryTimeout(sqlite3.OperationalError):
-    """A statement ran longer than SQLITE_STATEMENT_TIMEOUT_MS and was interrupted."""
+    """A statement ran longer than SQLITE_STATEMENT_TIMEOUT_MS (or past the request deadline)."""
+
+
+# perf_counter() value after which statements of the current request are interrupted (set by the
+# HTTP middleware from REQUEST_TIMEOUT_S), so a request that timed out stops its database work too.
+REQUEST_DEADLINE: contextvars.ContextVar = contextvars.ContextVar("querypilot_request_deadline", default=None)
+
+
+def statement_deadline(limit_ms: float) -> tuple:
+    """(deadline, reason) for a statement starting now: the earlier of the statement timeout and
+    the request deadline, or (None, None)."""
+    now = time.perf_counter()
+    options = []
+    if limit_ms and limit_ms > 0:
+        options.append((now + limit_ms / 1000.0, f"Statement stopped after {limit_ms} ms (SQLITE_STATEMENT_TIMEOUT_MS)."))
+    rd = REQUEST_DEADLINE.get()
+    if rd is not None:
+        options.append((rd, "Statement stopped: the request exceeded REQUEST_TIMEOUT_S."))
+    return min(options) if options else (None, None)
 
 
 class DatabaseUnavailable(RuntimeError):
@@ -68,11 +91,36 @@ class SqliteAdapter(DatabaseAdapter):
     def __init__(self, path: str) -> None:
         self._settings = get_settings()
         self.path = validate_sqlite_file(path)
-        # FastAPI runs sync endpoints in a thread pool, and statements here toggle
-        # connection-level PRAGMAs, so every use of the shared connection is serialized.
+        # FastAPI runs sync endpoints in a thread pool. Each thread gets its own connection, so
+        # concurrent requests read in parallel instead of queueing behind one locked connection;
+        # the lock only guards bookkeeping and writes (index creation).
         self._lock = threading.RLock()
-        self._conn = self._connect()
+        self._local = threading.local()
+        self._connections: list = []
+        first = self._connect()                      # fails fast on a bad file
+        self._local.conn = first
+        self._connections.append(first)
         self._stats_cache: dict[str, tuple[float, TableStatistics]] = {}
+
+    @property
+    def _conn(self):
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = self._connect()
+            self._local.conn = c
+            with self._lock:
+                self._connections.append(c)
+        return c
+
+    def close(self) -> None:
+        with self._lock:
+            for c in self._connections:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+            self._connections.clear()
+        self._local = threading.local()
 
     # -- connection ----------------------------------------------------------
     def _connect(self):
@@ -108,24 +156,24 @@ class SqliteAdapter(DatabaseAdapter):
         return not self._settings.allow_index_creation
 
     def _rows(self, sql: str, params: Optional[list] = None) -> tuple[list[str], list[tuple]]:
-        limit_ms = self._settings.sqlite_statement_timeout_ms
-        with self._lock:
-            if limit_ms and limit_ms > 0:
-                deadline = time.perf_counter() + limit_ms / 1000.0
-                # called every N virtual-machine steps; a non-zero return interrupts the statement
-                self._conn.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 20000)
-            try:
-                cur = self._conn.execute(sql, params or [])
-                rows = cur.fetchall()
-            except sqlite3.OperationalError as e:
-                if limit_ms and "interrupted" in str(e).lower():
-                    raise QueryTimeout(
-                        f"Statement stopped after {limit_ms} ms (SQLITE_STATEMENT_TIMEOUT_MS).") from e
-                raise
-            finally:
-                self._conn.set_progress_handler(None, 0)
-            cols = [d[0] for d in cur.description] if cur.description else []
-            return cols, [tuple(r) for r in rows]
+        conn = self._conn                                  # this thread's connection
+        deadline, reason = statement_deadline(self._settings.sqlite_statement_timeout_ms)
+        if deadline is not None:
+            if time.perf_counter() > deadline:
+                raise QueryTimeout(reason)
+            # called every N virtual-machine steps; a non-zero return interrupts the statement
+            conn.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 20000)
+        try:
+            cur = conn.execute(sql, params or [])
+            rows = cur.fetchall()
+        except sqlite3.OperationalError as e:
+            if deadline is not None and "interrupted" in str(e).lower():
+                raise QueryTimeout(reason) from e
+            raise
+        finally:
+            conn.set_progress_handler(None, 0)
+        cols = [d[0] for d in cur.description] if cur.description else []
+        return cols, [tuple(r) for r in rows]
 
     # -- schema discovery ----------------------------------------------------
     def get_tables(self) -> list[str]:
@@ -214,15 +262,96 @@ class SqliteAdapter(DatabaseAdapter):
             ts, cached = self._stats_cache[table]
             if now - ts < self._settings.stats_cache_ttl:
                 return cached
-        computed = self._compute_statistics(table)
+        stored = self._load_persisted(table) if use_cache else None
+        computed = stored or self._compute_statistics(table)
         self._stats_cache[table] = (now, computed)
+        if stored is None:
+            self._persist(table, computed)
         return computed
+
+    # -- persisted statistics: valid while the database file is unchanged ------------------
+    def _stats_file(self) -> Optional[Path]:
+        if not self._settings.stats_persist:
+            return None
+        base = Path(self._settings.stats_cache_dir) if self._settings.stats_cache_dir else \
+            Path(__file__).resolve().parents[2] / "data" / "stats_cache"
+        return base / (hashlib.sha1(str(self.path).encode("utf-8")).hexdigest() + ".json")
+
+    def _signature(self) -> list:
+        st = self.path.stat()
+        return [st.st_size, st.st_mtime_ns]
+
+    def _load_persisted(self, table: str) -> Optional[TableStatistics]:
+        f = self._stats_file()
+        try:
+            if f is None or not f.exists():
+                return None
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if data.get("signature") != self._signature() or table not in data.get("tables", {}):
+                return None
+            t = data["tables"][table]
+            cols = {name: ColumnStatistics(**{**c, "most_common": [tuple(m) for m in c["most_common"]]})
+                    for name, c in t["columns"].items()}
+            return TableStatistics(table=t["table"], row_count=t["row_count"], columns=cols,
+                                   collected_at=t["collected_at"], source=t["source"])
+        except Exception:
+            return None
+
+    def _persist(self, table: str, stats: TableStatistics) -> None:
+        f = self._stats_file()
+        if f is None:
+            return
+        def plain(v):
+            return v if isinstance(v, (int, float, str)) or v is None else None   # blobs are not kept
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            if f.exists():
+                data = json.loads(f.read_text(encoding="utf-8"))
+            if data.get("signature") != self._signature():
+                data = {"signature": self._signature(), "path": str(self.path), "tables": {}}
+            data["tables"][table] = {
+                "table": stats.table, "row_count": stats.row_count, "collected_at": stats.collected_at,
+                "source": stats.source,
+                "columns": {n: {"column": c.column, "data_type": c.data_type, "distinct_count": c.distinct_count,
+                                "null_count": c.null_count, "null_fraction": c.null_fraction,
+                                "min_value": plain(c.min_value), "max_value": plain(c.max_value),
+                                "most_common": [[plain(v), n2] for v, n2 in c.most_common]}
+                            for n, c in stats.columns.items()},
+            }
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(f)
+        except Exception:
+            pass
+
+    # -- sampling ------------------------------------------------------------------------------
+    def sample_sql(self, table: str, k: int) -> Optional[str]:
+        """Up to `k` rows at random rowids (deterministic per table). None for WITHOUT ROWID tables."""
+        qt = _quote_ident(table)
+        try:
+            _, r = self._rows(f"SELECT MIN(rowid), MAX(rowid), COUNT(*) FROM {qt}")
+        except sqlite3.Error:
+            return None
+        lo, hi, n = r[0]
+        if not n or lo is None:
+            return f"SELECT * FROM {qt}"
+        if n <= k:
+            return f"SELECT * FROM {qt}"
+        rng = random.Random(int(hashlib.sha1(table.encode("utf-8")).hexdigest()[:8], 16))
+        span = hi - lo + 1
+        ids = sorted(rng.sample(range(lo, hi + 1), min(span, int(k * span / n) + 1)))
+        return f"SELECT * FROM {qt} WHERE rowid IN ({','.join(map(str, ids))})"
 
     def _compute_statistics(self, table: str) -> TableStatistics:
         schema = self.get_table_schema(table)
         qt = _quote_ident(table)
         _, rc = self._rows(f"SELECT COUNT(*) FROM {qt}")
         row_count = int(rc[0][0]) if rc else 0
+        if row_count > self._settings.stats_sample_threshold:
+            sampled = self._sampled_statistics(table, schema, row_count)
+            if sampled is not None:
+                return sampled
 
         col_stats: dict[str, ColumnStatistics] = {}
         for col in schema.columns:
@@ -269,6 +398,55 @@ class SqliteAdapter(DatabaseAdapter):
             collected_at=datetime.now(timezone.utc).isoformat(),
         )
 
+    def _sampled_statistics(self, table: str, schema, row_count: int) -> Optional[TableStatistics]:
+        """Statistics from a random sample: exact row count; distinct counts by the GEE estimator
+        (sqrt(N/n)*f1 + values seen more than once), exact for unique keys; null fraction, MCVs and
+        min/max from the sample."""
+        cfg = self._settings
+        sql = self.sample_sql(table, cfg.stats_sample_rows)
+        if sql is None:
+            return None
+        cols, rows = self._rows(sql)
+        n = len(rows)
+        if not n:
+            return None
+        unique = {c.lower() for c in schema.primary_key} if len(schema.primary_key) == 1 else set()
+        unique |= {i.columns[0].lower() for i in schema.indexes if i.unique and len(i.columns) == 1}
+        scale = row_count / n
+        col_stats: dict[str, ColumnStatistics] = {}
+        for j, col in enumerate(cols):
+            values = [r[j] for r in rows]
+            nonnull = [v for v in values if v is not None]
+            null_fraction = 1 - len(nonnull) / n
+            counts: dict = {}
+            for v in nonnull:
+                counts[v] = counts.get(v, 0) + 1
+            d_sample = len(counts)
+            f1 = sum(1 for c in counts.values() if c == 1)
+            if col.lower() in unique or (nonnull and f1 / len(nonnull) > 0.95 and d_sample > 50):
+                distinct = int(round(row_count * (1 - null_fraction)))        # (nearly) unique
+            else:
+                distinct = int(round(math.sqrt(scale) * f1 + (d_sample - f1)))
+            distinct = max(d_sample, min(distinct, int(row_count * (1 - null_fraction)) or d_sample))
+            cap = max(cfg.mcv_min_distinct_cap, int(row_count * cfg.mcv_distinct_ratio) + 1)
+            mcv = []
+            if 0 < distinct <= cap:
+                top = sorted(counts.items(), key=lambda kv: -kv[1])[: int(cfg.mcv_limit)]
+                mcv = [(v, int(round(c * scale))) for v, c in top]
+            try:
+                lo, hi = (min(nonnull), max(nonnull)) if nonnull else (None, None)
+            except TypeError:                                           # mixed types in one column
+                lo = hi = None
+            ctype = next((c.data_type for c in schema.columns if c.name == col), "")
+            col_stats[col] = ColumnStatistics(
+                column=col, data_type=ctype, distinct_count=distinct,
+                null_count=int(round(null_fraction * row_count)), null_fraction=null_fraction,
+                min_value=lo, max_value=hi, most_common=mcv)
+        return TableStatistics(
+            table=table, row_count=row_count, columns=col_stats,
+            collected_at=datetime.now(timezone.utc).isoformat(),
+            source=f"Sampled from the connected database ({n:,} of {row_count:,} rows; distinct counts estimated)")
+
     def invalidate_stats(self, table: Optional[str] = None) -> None:
         if table is None:
             self._stats_cache.clear()
@@ -279,21 +457,21 @@ class SqliteAdapter(DatabaseAdapter):
     def execute_readonly(
         self, sql: str, params: Optional[list] = None, limit: Optional[int] = None
     ) -> tuple[list[str], list[tuple]]:
-        # Defence in depth: the safety validator gates callers, but we also set
-        # query_only so the engine itself refuses writes. The lock keeps the PRAGMA
-        # toggle from interleaving with other requests on the shared connection.
-        with self._lock:
+        # Defence in depth: the safety validator gates callers, but we also set query_only so the
+        # engine itself refuses writes. The connection belongs to this thread, so the PRAGMA toggle
+        # cannot interleave with another request.
+        conn = self._conn
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except sqlite3.Error:
+            pass
+        try:
+            cols, rows = self._rows(sql, params)
+        finally:
             try:
-                self._conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA query_only = OFF")
             except sqlite3.Error:
                 pass
-            try:
-                cols, rows = self._rows(sql, params)
-            finally:
-                try:
-                    self._conn.execute("PRAGMA query_only = OFF")
-                except sqlite3.Error:
-                    pass
         if limit is not None:
             rows = rows[:limit]
         return cols, rows
@@ -383,34 +561,53 @@ class SqliteAdapter(DatabaseAdapter):
 # ---------------------------------------------------------------------------
 # The currently connected database (switchable at runtime).
 # ---------------------------------------------------------------------------
+# Each browser session (X-QP-Session header, set by the frontend per tab) has its own connected
+# database, so one user switching databases does not switch everyone. Requests without a session
+# (scripts, tests) use the server default. Sessions are kept in an LRU of MAX_SESSIONS entries.
+from collections import OrderedDict  # noqa: E402
+
+SESSION: contextvars.ContextVar = contextvars.ContextVar("querypilot_session", default=None)
 _CURRENT: Optional[SqliteAdapter] = None
+_SESSIONS: "OrderedDict[str, object]" = OrderedDict()
 _CURRENT_LOCK = threading.Lock()
 
 
 def get_adapter() -> SqliteAdapter:
-    """Return the connected adapter, opening the configured default on first use."""
+    """The adapter of the current session, else the server default (opened on first use)."""
     global _CURRENT
+    sid = SESSION.get()
     with _CURRENT_LOCK:
+        if sid is not None and sid in _SESSIONS:
+            _SESSIONS.move_to_end(sid)
+            return _SESSIONS[sid]
         if _CURRENT is None:
             _CURRENT = SqliteAdapter(get_settings().database_path)
         return _CURRENT
 
 
+def set_adapter(adapter: Optional[SqliteAdapter]) -> None:
+    """Make `adapter` the current database of this session (or the server default without one)."""
+    global _CURRENT
+    sid = SESSION.get()
+    with _CURRENT_LOCK:
+        if sid is None:
+            _CURRENT = adapter
+            return
+        if adapter is None:
+            _SESSIONS.pop(sid, None)
+            return
+        _SESSIONS[sid] = adapter
+        _SESSIONS.move_to_end(sid)
+        while len(_SESSIONS) > max(1, get_settings().max_sessions):
+            _SESSIONS.popitem(last=False)        # least recently used session falls back to the default
+
+
 def connect_database(path: str) -> SqliteAdapter:
-    """Validate and switch to another SQLite file; the previous one stays if this fails.
+    """Validate and switch this session to another SQLite file; the previous one stays if this fails.
 
     The old adapter is not closed explicitly: requests already running on it must be able
-    to finish. Its connection is released once nothing references it any more.
+    to finish. Its connections are released once nothing references it any more.
     """
-    global _CURRENT
     new = SqliteAdapter(path)
-    with _CURRENT_LOCK:
-        _CURRENT = new
+    set_adapter(new)
     return new
-
-
-def set_adapter(adapter: Optional[SqliteAdapter]) -> None:
-    """Install an adapter directly (used by tests)."""
-    global _CURRENT
-    with _CURRENT_LOCK:
-        _CURRENT = adapter

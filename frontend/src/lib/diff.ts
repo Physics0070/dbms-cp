@@ -33,7 +33,7 @@ export interface PlanDiffResult {
   notes: { status: PlanDiffStatus; text: string }[];
 }
 
-const JOINS = new Set(["HashJoin", "NestedLoopJoin", "IndexNestedLoopJoin", "MergeJoin", "Join"]);
+const JOINS = new Set(["HashJoin", "NestedLoopJoin", "IndexNestedLoopJoin", "AutoIndexNestedLoopJoin", "MergeJoin", "Join"]);
 
 /** Flatten a plan into (key -> node). A node's key is derived from the relations beneath it
  *  (scan aliases) and its operator class, so the same logical step matches across plans even if

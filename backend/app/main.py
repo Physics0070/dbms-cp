@@ -96,6 +96,9 @@ def _mount_frontend() -> None:
         target = (root / full_path).resolve()
         if full_path and target.is_file() and root in target.parents:  # no path traversal
             return FileResponse(target)
+        if "." in full_path.rsplit("/", 1)[-1]:
+            # a missing *file* (asset, favicon): a real 404, not the app's HTML with a 200
+            raise HTTPException(status_code=404, detail="Not found")
         return FileResponse(index)
 
 

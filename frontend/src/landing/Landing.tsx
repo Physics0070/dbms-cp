@@ -55,7 +55,8 @@ export default function Landing() {
       <main className="relative z-10">
         {CHAPTERS.map((c) => (
           <section key={c.k} className="flex min-h-screen items-center px-5 sm:px-10" aria-labelledby={`ch-${c.k}`}>
-            <div className="max-w-xl">
+            {/* below xl the scene runs behind the copy: give the copy its own backdrop so it stays legible */}
+            <div className="-mx-5 max-w-xl bg-[#0e0f11]/75 px-5 py-6 backdrop-blur-[2px] xl:mx-0 xl:bg-transparent xl:px-0 xl:py-0 xl:backdrop-blur-none">
               <p className="mb-4 font-mono text-xs tracking-widest text-[#ff5a1f]">CHAPTER {c.k}</p>
               <h2 id={`ch-${c.k}`} className="font-['Fraunces',serif] text-5xl font-light leading-[1.02] tracking-tight sm:text-7xl">{c.title}</h2>
               <p className="mt-6 text-base leading-relaxed text-[#bdb8ab] sm:text-lg">{c.body}</p>

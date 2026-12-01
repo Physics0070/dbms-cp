@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     sqlite_statement_timeout_ms: int = 30000    # SQLite statements are interrupted after this; 0 disables
     pg_connect_timeout_s: int = 8
     allow_path_connect: bool = True             # False on hosted deployments: only uploads/startup DB
+    # Who may connect by file path: "local" = loopback clients only, unless API_TOKEN is set (then any
+    # authenticated client); "any" = everyone who can reach the server (old behaviour).
+    path_connect_scope: str = "local"
+    max_sessions: int = 64                      # browser sessions with their own connected database (LRU)
 
     # --- AI -----------------------------------------------------------------
     openai_api_key: str = ""
@@ -83,6 +87,12 @@ class Settings(BaseSettings):
     example_limit: int = 6               # example queries generated from the schema
     optimizer_version: str = "1.1.0"
     stats_cache_ttl: int = 300
+    stats_sample_threshold: int = 200000 # tables above this many rows get sampled statistics
+    stats_sample_rows: int = 20000       # rows sampled for those statistics
+    stats_persist: bool = True           # keep statistics on disk until the database file changes
+    stats_cache_dir: str = ""            # empty -> backend/data/stats_cache
+    estimate_sample_rows: int = 2000     # rows a hard-to-model predicate is evaluated on
+    estimate_sample_timeout_ms: int = 1500
 
     # --- AI copilot privacy -------------------------------------------------
     copilot_send_schema: bool = True     # False -> table/column names are obfuscated before any external call
@@ -92,6 +102,10 @@ class Settings(BaseSettings):
     max_request_mb: int = 10             # body cap for every endpoint except /api/database/upload
     request_timeout_s: float = 300.0     # 0 disables; client gets 504 (a running sync handler is not killed)
     rate_limit_per_min: int = 120        # per client IP on heavy endpoints; 0 disables
+    # Comma-separated IPs/CIDRs of reverse proxies whose X-Forwarded-For is trusted (e.g. "127.0.0.1,10.0.0.0/8").
+    # Empty: the TCP peer is the client. The limiter is per process: with several workers or instances,
+    # each enforces its own limit, so rate-limit at the proxy/gateway (or a shared store) when scaling out.
+    trusted_proxies: str = ""
     api_token: str = ""                  # set -> every /api/* call except /api/health needs "Authorization: Bearer <token>"
     serve_frontend: bool = True          # serve frontend/dist (if built) from this server
     frontend_dist: str = ""              # empty -> ../frontend/dist relative to the repo

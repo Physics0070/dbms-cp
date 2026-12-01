@@ -13,14 +13,13 @@ It remains an estimate and is always reported as one.
 """
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Optional
 
 from sqlglot import exp
 
+from ..cost_model import CALIBRATION_FILE, FEATURES, Work, default_weights, load_weights  # noqa: F401  (re-exported)
 from ..parser import parse_query
 from ..selectivity import SelectivityEstimator
 from .common import (
@@ -35,43 +34,6 @@ from .common import (
     split_and,
     where_conjuncts,
 )
-
-FEATURES = ("statements", "scan_rows", "scan_pages", "probe_steps", "probe_rows", "sort_work",
-            "agg_rows", "temp_rows", "sub_execs", "filter_rows", "out_rows")
-CALIBRATION_FILE = Path(__file__).with_name("calibration.json")
-
-
-class Work(dict):
-    """Feature counts; supports adding (optionally scaled) work."""
-
-    def __init__(self, **kw):
-        super().__init__({f: 0.0 for f in FEATURES})
-        self.update(kw)
-
-    def add(self, other: "Work", times: float = 1.0) -> "Work":
-        for k, v in other.items():
-            self[k] = self.get(k, 0.0) + v * times
-        return self
-
-
-def default_weights(cfg) -> dict:
-    row, op, io = cfg.cost_cpu_per_row, cfg.cost_cpu_per_operator, cfg.cost_io_per_page
-    return {"statements": 0.0, "scan_rows": row, "scan_pages": io, "probe_steps": row, "probe_rows": row,
-            "sort_work": row, "agg_rows": row, "temp_rows": row, "sub_execs": op, "filter_rows": row,
-            "out_rows": op}
-
-
-def load_weights(cfg) -> tuple[dict, str]:
-    if getattr(cfg, "rewrite_use_calibration", True) and CALIBRATION_FILE.exists():
-        try:
-            data = json.loads(CALIBRATION_FILE.read_text(encoding="utf-8"))
-            w = default_weights(cfg)
-            w.update({k: float(v) for k, v in data["weights"].items() if k in FEATURES})
-            return w, f"calibrated on {data.get('fitted_on', 'benchmark data')}"
-        except Exception:
-            pass
-    return default_weights(cfg), "configured cost constants (uncalibrated)"
-
 
 @dataclass
 class Rel:
@@ -94,9 +56,10 @@ def _log2(n: float) -> float:
 
 
 class SqlCost:
-    def __init__(self, stats, schema, cfg):
+    def __init__(self, stats, schema, cfg, engine: Optional[str] = None):
         self.stats, self.schema, self.cfg = stats, schema, cfg
-        self.weights, self.weights_source = load_weights(cfg)
+        engine = engine or getattr(getattr(stats, "adapter", None), "dialect", None) or "sqlite"
+        self.weights, self.weights_source = load_weights(cfg, engine)
         self._sel_cache: dict[str, float] = {}
 
     # -- public --------------------------------------------------------------

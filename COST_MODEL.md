@@ -1,128 +1,81 @@
 # Cost Model
 
-This is an **explicit, educational** cost model, deliberately independent of SQLite's
-own planner. It expresses cost in abstract units that combine estimated **I/O** and
-**CPU** work (and, where relevant, **memory**). It never copies a cost value from
-SQLite.
+One cost model (`backend/app/optimizer/cost_model.py`) is shared by the plan picker
+(`physical_plans.py`) and the SQL rewrite engine (`sql_rewrite/cost.py`). It never copies a
+cost value from the database. It is an **estimate**, always labelled as one, and never a timing.
 
-All constants come from configuration (`config.py` / `.env`) — there are no magic
-numbers embedded in the logic.
+## Work, not formulas
 
-## Constants
+Every operator is described by the work it does, in units you can check by hand:
 
-| Symbol | Setting | Default | Meaning |
-|-------|---------|---------|---------|
-| `Cio`  | `COST_IO_PER_PAGE` | 1.0 | cost of touching one page of I/O |
-| `Ccpu` | `COST_CPU_PER_ROW` | 0.01 | cost of processing one row in CPU |
-| `Cop`  | `COST_CPU_PER_OPERATOR` | 0.0025 | small per-tuple/operator overhead |
-| `R`    | `ROWS_PER_PAGE` | 100 | rows assumed to fit on one page |
+| Feature | Counts |
+|---|---|
+| `statements` | executed statements (fixed per-statement overhead) |
+| `scan_rows` / `scan_pages` | rows and pages read by sequential scans |
+| `probe_steps` / `probe_rows` | B-tree levels walked by index lookups / rows they fetch |
+| `sort_work` | n·log₂n comparisons: sorts, GROUP BY temp B-trees, automatic and IN-list indexes |
+| `agg_rows` / `temp_rows` | rows aggregated or de-duplicated / rows written to temporary storage |
+| `sub_execs` | executions of correlated subqueries (one per outer row) |
+| `filter_rows` / `out_rows` | rows a predicate is evaluated on / rows an operator outputs |
 
-Helper: `pages(n) = ceil(n / R)`.
+**Cost = Σ weight × work.** The cpu / io / memory breakdown shown in the UI splits the same sum:
+io is the page-read part, memory the sort and temporary-storage part, cpu the rest.
 
-Each operator returns a `CostBreakdown(cpu, io, memory)`; `total = cpu + io + memory`.
-A node's **cumulative** cost combines its children's cumulative cost with its own self
-cost (see joins below).
+## Weights: calibrated per engine
 
-## Access operators
+`bench/calibrate.py` fits the weights to latencies measured by `bench/framework.py`:
+non-negative least squares on *relative* error, one fit per database engine, stored in
+`backend/app/optimizer/calibration.json`. A calibrated cost approximates milliseconds on the
+calibration machine. Validation is leave-one-database-out; the file records it.
 
-### Sequential Scan — `seq_scan(N)`
-Reads every page and inspects every row of a table with `N` rows.
-```
-io  = pages(N) * Cio
-cpu = N * Ccpu
-```
+| Engine | Fitted on | Held-out rank correlation (estimate vs latency) | Rewrite decision agreeing with the measured verdict |
+|---|---|---|---|
+| SQLite | ecommerce_small, library_small | 0.90 / 0.87 | 17/17 and 7/7 (24/24 in training) |
+| DuckDB | ecommerce_small, library_small | 0.61 / 0.64 | 14/27 and 6/15: no better than chance |
 
-### Index Scan — `index_scan(N, matched)`
-B-tree descent proportional to `log2(N)`, then read the matching leaf pages.
-```
-io  = (log2(max(2,N)) + pages(matched)) * Cio
-cpu = matched * Ccpu
-```
-`matched = N * selectivity(predicate)`, using the selectivity engine.
+The SQLite model ranks plans and rewrites well, but its absolute milliseconds are loose (median
+relative error 0.7–1.5 on held-out data): use it to compare, not to predict a time. Because the DuckDB
+model cannot tell good rewrites from bad ones, and DuckDB decorrelates subqueries itself, the rewrite
+engine applies only work-removing rules on DuckDB (see [REWRITE_ENGINE.md](REWRITE_ENGINE.md)).
 
-### Index Probe — `index_probe(N, matched_per_key)`
-Cost of a **single** index lookup, used inside an index-nested-loop join.
-```
-io  = (log2(max(2,N)) + pages(matched_per_key)) * Cio
-cpu = matched_per_key * Ccpu
-```
-where `matched_per_key ≈ N / distinct(join_key)`.
+Without a calibration for an engine (or with `REWRITE_USE_CALIBRATION=false`), weights come from
+the configured constants — `COST_CPU_PER_ROW` for row features, `COST_IO_PER_PAGE` for pages,
+`COST_CPU_PER_OPERATOR` for per-row overhead — and costs are abstract units. A calibration is
+machine-specific: re-run the two commands in [BENCHMARKS.md](BENCHMARKS.md) after moving hardware.
 
-## Row operators
+## Operators the planner costs
 
-| Operator | CPU | Memory | Notes |
-|----------|-----|--------|-------|
-| Filter `filter(in)` | `in * Ccpu` | – | apply a predicate to `in` rows |
-| Projection `projection(in)` | `in * Cop` | – | cheap; narrows columns |
-| Sort `sort(in)` | `in * log2(in) * Ccpu` | `pages(in) * Cio` | comparison sort |
-| Aggregate `aggregate(in, g)` | `in * Ccpu` | `pages(g) * Cio` | hash aggregation into `g` groups |
-| Output `output(rows)` | `rows * Cop` | – | producing result rows |
+Each engine is planned with the operators it actually executes (`JOIN_METHODS`):
 
-## Join operators
+| Engine | Join methods |
+|---|---|
+| SQLite | nested loop; index nested loop (existing index on the inner key, including the INTEGER PRIMARY KEY rowid); **automatic index** nested loop (SQLite builds a temporary index on the inner key: `sort_work + temp_rows` once, then one probe per outer row) |
+| DuckDB | nested loop, hash join |
+| MySQL | nested loop, index nested loop, hash join |
+| PostgreSQL and others | nested loop, index nested loop, hash join, merge join |
 
-Let the left (outer) subtree produce `L` rows with cumulative cost `cum(L)`, and the
-right (inner) subtree produce `Ri` rows with cumulative cost `cum(R)`.
+| Operator | Work |
+|---|---|
+| sequential scan of N rows | `scan_rows = N`, `scan_pages = ⌈N / ROWS_PER_PAGE⌉` (no pages when repeated: warm cache) |
+| index scan / one lookup | `probe_steps = log₂N`, `probe_rows = matches` |
+| nested loop, L outer rows, inner of N | `scan_rows = (L−1)·N`, `filter_rows = L·N` |
+| index nested loop | per outer row: one lookup (+ residual filter on fetched rows) |
+| automatic index | `sort_work = R·log₂R`, `temp_rows = R` once, then one lookup per outer row |
+| hash join | `temp_rows = build`, `probe_rows = probe` |
+| merge join | sorts of both inputs + `filter_rows = L + R` |
+| filter / projection / output | `filter_rows` / `out_rows` |
+| sort | `sort_work = n·log₂n` |
+| aggregate | `agg_rows = input`, `temp_rows = groups` (SQLite: plus a sort, its GROUP BY temp B-tree, unless an index already orders the keys) |
+| DISTINCT | `agg_rows`, `temp_rows` (SQLite: temp B-tree) |
 
-### Nested-Loop Join
-Inner side is re-scanned once per outer row.
-```
-self.cpu   = L * Ri * Cop
-cumulative = cum(L) + L * cum(R) + self.total
-```
-Cheap only when the inner input is tiny.
+SQLite specifics the planner also models: an unused LEFT JOIN on a unique key is omitted (SQLite drops
+it), an INTEGER PRIMARY KEY is the rowid B-tree (equality, `IN (…)` lists and `IN (subquery)` use it), and
+GROUP BY / ORDER BY on an index-ordered key need no sort. On the benchmark workloads this raised the share
+of plans with no difference from SQLite's `EXPLAIN QUERY PLAN` from 25/63 to 48/63 (library) and to
+80/100 (e-commerce).
 
-### Index-Nested-Loop Join *(only when the inner join key is indexed)*
-Each outer row probes the inner index instead of re-scanning.
-```
-per_probe  = index_probe(N_inner, N_inner / distinct(join_key))
-cumulative = cum(L) + L * per_probe.total
-```
+## Join output cardinality
 
-### Hash Join *(equi-joins only)*
-Build a hash table on the smaller input, probe with the larger.
-```
-build, probe = sorted([L, Ri])            # build on the smaller
-self.cpu     = (build + probe) * Ccpu
-self.memory  = pages(build) * Cio         # hash table resident
-cumulative   = cum(L) + cum(R) + self.total
-```
-
-### Merge Join *(equi-joins only; requires sorted inputs)*
-Sort both inputs on the join key, then merge.
-```
-self.cpu   = (L + Ri) * Ccpu
-cumulative = cum(L) + cum(R) + sort(L).total + sort(Ri).total + self.cpu
-```
-
-## Join output cardinality (System-R)
-
-For an equi-join `A.a = B.b`:
-```
-|A ⋈ B| = |A| * |B| / max(distinct(a), distinct(b))
-```
-For a non-equi join, `DEFAULT_JOIN_SELECTIVITY` is used; a cross join uses selectivity 1.
-For `LEFT`/`RIGHT`/`FULL` joins the NULL-extended rows of the preserved side(s) are added
-(see [STATISTICS.md](STATISTICS.md)).
-
-## Top operators
-
-| Operator | Self cost | Output rows |
-|---|---|---|
-| Filter (residual / HAVING) | `filter(input)` | `input · selectivity` (HAVING: configured default) |
-| Aggregate | `aggregate(input, groups)` | estimated groups |
-| Distinct | `aggregate(input, distinct)` (hash-based) | estimated distinct rows |
-| Sort | `sort(input)` | input |
-| Limit | `output(rows)` | `min(limit, input - offset)` |
-
-The cost model does not stop early under LIMIT: the operators below it are costed for
-their full input.
-
-## Why these shapes?
-
-- I/O dominates scans; CPU dominates comparisons and sorts — the constants let you tune
-  the balance to match a target storage/CPU profile.
-- Nested-loop's `L * cum(R)` term makes it explode for large inners, which is exactly
-  why hash/merge/index-nested-loop win on big equi-joins — and the optimizer discovers
-  that purely from cost.
-- All inputs (`N`, `matched`, `distinct`, `groups`) come from statistics computed on the
-  live database, so plan choice reflects the **actual** data distribution and skew.
+One definition, `cardinality.equi_join_selectivity`, for the planner and the cardinality model:
+`|A ⋈ B| = |A|·|B| / max(distinct(a), distinct(b))` per equi-join key; outer joins add their
+NULL-extended rows (`cardinality.outer_join_rows`). See [STATISTICS.md](STATISTICS.md).

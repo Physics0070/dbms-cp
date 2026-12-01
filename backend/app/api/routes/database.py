@@ -17,6 +17,15 @@ from ...database.sqlite_adapter import (
 router = APIRouter(tags=["database"])
 
 
+def _is_loopback(request: Request) -> bool:
+    import ipaddress
+    host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class ConnectRequest(BaseModel):
     path: str
 
@@ -46,10 +55,15 @@ def current_database() -> dict:
 
 
 @router.post("/api/database/connect")
-def connect(req: ConnectRequest) -> dict:
+def connect(req: ConnectRequest, request: Request) -> dict:
     """Switch to another SQLite or DuckDB database file. The previous connection is kept on failure."""
-    if not get_settings().allow_path_connect:
+    cfg = get_settings()
+    if not cfg.allow_path_connect:
         raise HTTPException(status_code=403, detail="Connecting by file path is disabled on this server. Upload a database instead.")
+    if cfg.path_connect_scope != "any" and not cfg.api_token and not _is_loopback(request):
+        # opening arbitrary server paths is for the machine's own user, or an authenticated client
+        raise HTTPException(status_code=403, detail="Connecting by file path is only allowed from this machine "
+                                                    "unless API_TOKEN is set. Upload a database instead.")
     path = req.path.strip().strip('"')
     if not path:
         raise HTTPException(status_code=400, detail="Enter the path to a SQLite database file.")

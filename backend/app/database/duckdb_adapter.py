@@ -153,6 +153,9 @@ class DuckdbAdapter(DatabaseAdapter):
         self.server_version = duckdb.__version__
         self._stats_cache: dict[str, tuple[float, TableStatistics]] = {}
 
+    def sample_sql(self, table: str, k: int):
+        return f"SELECT * FROM {_quote_ident(table)} USING SAMPLE {int(k)} ROWS (reservoir, 42)"
+
     def close(self) -> None:
         with self._lock:
             try:
@@ -187,7 +190,10 @@ class DuckdbAdapter(DatabaseAdapter):
         if guard:
             check_sql(sql)
         with self._lock:
-            timer = threading.Timer(STATEMENT_TIMEOUT_S, self._conn.interrupt)
+            from .sqlite_adapter import REQUEST_DEADLINE
+            rd = REQUEST_DEADLINE.get()
+            limit = STATEMENT_TIMEOUT_S if rd is None else max(0.0, min(STATEMENT_TIMEOUT_S, rd - time.perf_counter()))
+            timer = threading.Timer(limit, self._conn.interrupt)
             timer.start()
             try:
                 cur = self._conn.execute(sql, params or [])

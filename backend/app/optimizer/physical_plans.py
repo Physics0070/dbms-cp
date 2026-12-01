@@ -12,8 +12,8 @@ from typing import Optional
 
 from ..config import Settings, get_settings
 from ..database.adapter import Index, TableSchema
-from .cardinality import cardenas, distinct_rows, outer_join_rows
-from .cost_model import CostBreakdown, CostModel
+from .cardinality import cardenas, distinct_rows, equi_join_selectivity, outer_join_rows
+from .cost_model import DEFAULT_JOIN_METHODS, JOIN_METHODS, CostBreakdown, CostModel
 from .parser import ParsedQuery
 from .relational_algebra import (
     Between,
@@ -21,6 +21,7 @@ from .relational_algebra import (
     Comparison,
     InList,
     Predicate,
+    SubqueryPredicate,
     UnknownPredicate,
 )
 from .selectivity import SelectivityEstimator
@@ -90,12 +91,16 @@ def _pred_column(p: Predicate) -> Optional[ColumnRef]:
         return p.left
     if isinstance(p, (Between, InList)):
         return p.col
+    if isinstance(p, SubqueryPredicate) and p.kind == "in":
+        return p.col
     return None
 
 
 def _sargable(p: Predicate) -> bool:
     if isinstance(p, Comparison):
         return not p.is_join_predicate and p.op in ("=", ">", ">=", "<", "<=")
+    if isinstance(p, SubqueryPredicate):       # x IN (uncorrelated subquery): one index lookup per value
+        return p.kind == "in" and not p.negated and not p.correlated and p.col is not None
     return isinstance(p, (Between, InList))
 
 
@@ -122,7 +127,8 @@ class PhysicalPlanner:
         self.stats = stats
         self.schema = schema
         self.cfg = settings or get_settings()
-        self.cost = CostModel(self.cfg)
+        self.engine = getattr(getattr(stats, "adapter", None), "dialect", None) or "sqlite"
+        self.cost = CostModel(self.cfg, self.engine)
         self.sel = SelectivityEstimator(stats, parsed.alias_to_table, self.cfg)
         self.pushdown = pushdown
         self.relations: dict[str, RelationInfo] = {}
@@ -181,7 +187,7 @@ class PhysicalPlanner:
         out.append(seq_path)
 
         # Index scans (one per usable index)
-        for idx in info.schema.indexes:
+        for idx in self._indexes(info):
             path = self._index_access_path(info, idx, final_rows)
             if path is not None:
                 out.append(path)
@@ -246,9 +252,20 @@ class PhysicalPlanner:
         base = self.relations[col.table].row_count
         return cardenas(cs.distinct_count, min(rows, base), base)
 
+    def _indexes(self, info: "RelationInfo") -> list[Index]:
+        """The table's indexes; on SQLite an INTEGER PRIMARY KEY is the rowid, itself a B-tree."""
+        out = list(info.schema.indexes)
+        pk = info.schema.primary_key
+        if self.engine == "sqlite" and len(pk) == 1:
+            col = info.schema.column(pk[0])
+            if col is not None and (col.data_type or "").upper() == "INTEGER" and \
+                    not any(i.columns[:1] == pk for i in out):
+                out.append(Index(name="INTEGER PRIMARY KEY", columns=list(pk), unique=True, origin="pk"))
+        return out
+
     def _index_on(self, alias: str, column: str) -> Optional[Index]:
         info = self.relations[alias]
-        for idx in info.schema.indexes:
+        for idx in self._indexes(info):
             if idx.columns and idx.columns[0].lower() == column.lower():
                 return idx
         return None
@@ -261,9 +278,9 @@ class PhysicalPlanner:
         # output cardinality (System-R for equi-joins)
         d_l = d_r = None
         if jc is not None and jc.op == "=" and isinstance(jc.right, ColumnRef):
-            d = max(self._distinct(jc.left), self._distinct(jc.right), 1)
-            out_rows = left.rows * right.rows / d
-            join_sel_note = f"1/max(distinct)=1/{d}"
+            sel = equi_join_selectivity(self._distinct(jc.left), self._distinct(jc.right))
+            out_rows = left.rows * right.rows * sel
+            join_sel_note = f"1/max(distinct)=1/{round(1 / sel)}"
             d_l, d_r = self._key_distinct(jc.left, left.rows), self._key_distinct(jc.right, right.rows)
         else:
             out_rows = left.rows * right.rows * (1.0 if jc is None else self.cfg.default_join_selectivity)
@@ -279,63 +296,127 @@ class PhysicalPlanner:
 
         candidates: list[PhysicalPlan] = []
         cond_text = str(jc) if jc else "cross join"
+        methods = JOIN_METHODS.get(self.engine, DEFAULT_JOIN_METHODS)
+        equi = jc is not None and jc.op == "=" and isinstance(jc.right, ColumnRef)
+        info = self.relations[right_alias]
+        inner_col = (jc.right if jc.right.table == right_alias else jc.left) if equi else None
+        matches = max(1.0, right.rows / max(1, self._distinct(inner_col))) if equi else right.rows
+        meta = {"condition": cond_text, "join_selectivity": join_sel_note}
 
-        # --- Nested-Loop Join ---
-        nlj_self = self.cost.nested_loop_compare(left.rows, right.rows)
-        nlj_cum = left.cumulative_cost + left.rows * right.cumulative_cost + nlj_self.total
+        # --- Nested loop: rescan the inner input for every outer row (always possible) ---
+        nlj_self = self.cost.nested_loop_compare(left.rows, info.row_count)
         candidates.append(PhysicalPlan(
-            "NestedLoopJoin", [left, right], out_rows, nlj_self, nlj_cum,
-            f"For each of {left.rows} outer rows, scan inner ({right.rows} rows). Cheap only for tiny inputs.",
-            {"condition": cond_text, "join_selectivity": join_sel_note},
+            "NestedLoopJoin", [left, right], out_rows, nlj_self,
+            left.cumulative_cost + right.cumulative_cost + nlj_self.total,
+            f"For each of {left.rows} outer rows, scan the inner table ({info.row_count} rows) again. "
+            "Cheap only for tiny inputs.", dict(meta),
         ))
 
-        # --- Index-Nested-Loop Join (only if inner join key is indexed) ---
-        if jc is not None and jc.op == "=" and isinstance(jc.right, ColumnRef):
-            inner_col = jc.right if jc.right.table == right_alias else jc.left
-            idx = self._index_on(right_alias, inner_col.column) if inner_col.table == right_alias else None
-            if idx is not None:
-                info = self.relations[right_alias]
-                per_probe = self.cost.index_probe(info.row_count, max(1.0, info.row_count / max(1, self._distinct(inner_col))))
-                inl_cum = left.cumulative_cost + left.rows * per_probe.total
-                candidates.append(PhysicalPlan(
-                    "IndexNestedLoopJoin", [left, right], out_rows,
-                    self.cost.output(out_rows), inl_cum,
-                    f"Probe index {idx.name} on inner join key once per outer row ({left.rows} probes).",
-                    {"condition": cond_text, "index": idx.name, "join_selectivity": join_sel_note},
-                ))
-
-        # --- Hash Join (equi only) ---
-        if jc is not None and jc.op == "=":
-            build_rows, probe_rows = sorted([left.rows, right.rows])
-            hj_self = self.cost.hash_join_self(build_rows, probe_rows)
-            hj_cum = left.cumulative_cost + right.cumulative_cost + hj_self.total
+        # --- Index nested loop: probe an existing index on the inner join key ---
+        idx = self._index_on(right_alias, inner_col.column) if equi and inner_col.table == right_alias else None
+        if idx is not None and "IndexNestedLoopJoin" in methods:
+            fetched = max(1.0, info.row_count / max(1, self._distinct(inner_col)))
+            per = self.cost.index_probe(info.row_count, fetched)
+            residual = self.cost.filter(fetched) if info.local_preds else CostBreakdown()
+            self_cost = CostBreakdown(per.cpu * left.rows + residual.cpu * left.rows, per.io * left.rows,
+                                      per.memory * left.rows) + self.cost.output(out_rows)
             candidates.append(PhysicalPlan(
-                "HashJoin", [left, right], out_rows, hj_self, hj_cum,
-                f"Build hash table on the smaller input ({build_rows} rows), probe with {probe_rows}. Great for large equi-joins.",
-                {"condition": cond_text, "build_rows": build_rows, "join_selectivity": join_sel_note},
+                "IndexNestedLoopJoin", [left, right], out_rows, self_cost,
+                left.cumulative_cost + self_cost.total,
+                f"Probe index {idx.name} on the inner join key once per outer row ({left.rows} probes).",
+                {**meta, "index": idx.name},
             ))
 
-            # --- Merge Join (equi only; requires both sides sorted) ---
-            sort_l = self.cost.sort(left.rows)
-            sort_r = self.cost.sort(right.rows)
-            mj_self = self.cost.merge_join_self(left.rows, right.rows)
-            mj_cum = left.cumulative_cost + right.cumulative_cost + sort_l.total + sort_r.total + mj_self.total
+        # --- Automatic index (SQLite): build a temporary index on the inner key, then probe it ---
+        if equi and idx is None and "AutoIndexNestedLoopJoin" in methods:
+            build = self.cost.automatic_index(right.rows)
+            per = self.cost.index_probe(right.rows, matches)
+            self_cost = build + CostBreakdown(per.cpu * left.rows, per.io * left.rows, per.memory * left.rows) \
+                + self.cost.output(out_rows)
             candidates.append(PhysicalPlan(
-                "MergeJoin", [left, right], out_rows, mj_self + sort_l + sort_r, mj_cum,
-                "Sort both inputs on the join key, then merge. Wins when inputs are already ordered.",
-                {"condition": cond_text, "join_selectivity": join_sel_note,
-                 "includes_sort": True},
+                "AutoIndexNestedLoopJoin", [left, right], out_rows, self_cost,
+                left.cumulative_cost + right.cumulative_cost + self_cost.total,
+                f"No index on the inner join key: build a temporary index over the {right.rows} filtered inner "
+                f"rows, then probe it once per outer row ({left.rows} probes). This is SQLite's automatic index.",
+                {**meta, "automatic_index": True},
+            ))
+
+        # --- Hash join (engines that have one) ---
+        if equi and "HashJoin" in methods:
+            build_rows, probe_rows = sorted([left.rows, right.rows])
+            hj_self = self.cost.hash_join_self(build_rows, probe_rows)
+            candidates.append(PhysicalPlan(
+                "HashJoin", [left, right], out_rows, hj_self,
+                left.cumulative_cost + right.cumulative_cost + hj_self.total,
+                f"Build a hash table on the smaller input ({build_rows} rows), probe with {probe_rows}.",
+                {**meta, "build_rows": build_rows},
+            ))
+
+        # --- Merge join (engines that have one; both inputs sorted on the key) ---
+        if equi and "MergeJoin" in methods:
+            sort_l, sort_r = self.cost.sort(left.rows), self.cost.sort(right.rows)
+            mj_self = self.cost.merge_join_self(left.rows, right.rows)
+            candidates.append(PhysicalPlan(
+                "MergeJoin", [left, right], out_rows, mj_self + sort_l + sort_r,
+                left.cumulative_cost + right.cumulative_cost + sort_l.total + sort_r.total + mj_self.total,
+                "Sort both inputs on the join key, then merge.", {**meta, "includes_sort": True},
             ))
 
         candidates.sort(key=lambda p: p.cumulative_cost)
         return candidates[0]
 
+    def _referenced(self, alias: str) -> bool:
+        """Is `alias` used anywhere but its own join condition?"""
+        p = self.parsed
+        if any(t == "*" for t in p.projections) or (p.is_star and not p.projections):
+            return True                                     # bare SELECT * reads every table
+        prefix = f"{alias}."
+        texts = list(p.projections) + list(p.group_by) + list(p.order_by) + list(p.aggregates) + [p.having or ""]
+        if any(prefix in t for t in texts):
+            return True
+        if any(alias in q.tables() for q in p.base_predicates()):
+            return True
+        return sum(alias in (jc.left.table, getattr(jc.right, "table", None)) for jc in p.join_conditions) > 1
+
+    def omitted_left_join(self, alias: str) -> bool:
+        """SQLite drops a LEFT JOIN whose table is unused and joined on a unique key (each row has
+        at most one partner, so the join cannot change the result)."""
+        if self.engine != "sqlite" or self.parsed.join_types.get(alias) != "LEFT" or self._referenced(alias):
+            return False
+        mine = [jc for jc in self.parsed.join_conditions
+                if alias in (jc.left.table, getattr(jc.right, "table", None)) and jc.op == "="]
+        if len(mine) != 1:
+            return False
+        jc = mine[0]
+        col = jc.left if jc.left.table == alias else jc.right
+        info = self.relations[alias]
+        keys = [set(c.lower() for c in info.schema.primary_key)] + \
+            [set(c.lower() for c in i.columns) for i in info.schema.indexes if i.unique]
+        return any(k == {col.column.lower()} for k in keys if k)
+
     def build_left_deep(self, order: list[str]) -> PhysicalPlan:
         self.sel.null_extended = {}      # outer-join NULL extension depends on this order's joins
         current = self.best_access_path(order[0])
         for alias in order[1:]:
+            if self.omitted_left_join(alias):
+                current.meta.setdefault("omitted_left_joins", []).append(alias)
+                continue
             current = self.join(current, alias)
         return current
+
+    def _index_order(self, keys: list[str]) -> Optional[str]:
+        """An index that already delivers `keys` in order on a single, unfiltered relation (SQLite
+        then scans the index instead of sorting)."""
+        if self.engine != "sqlite" or len(self.relations) != 1 or not keys:
+            return None
+        info = next(iter(self.relations.values()))
+        if info.local_preds:
+            return None
+        cols = [k.split()[0].split(".")[-1].strip('"').lower() for k in keys]
+        for idx in self._indexes(info):
+            if [c.lower() for c in idx.columns[:len(cols)]] == cols:
+                return idx.name
+        return None
 
     # -- finalize with common top operators ----------------------------------
     def finalize(self, join_plan: PhysicalPlan) -> PhysicalPlan:
@@ -354,6 +435,14 @@ class PhysicalPlanner:
             groups, gdetail = self._group_count(plan.rows)
             acost = self.cost.aggregate(plan.rows, groups)
             meta = {"group_by": self.parsed.group_by, "aggregates": self.parsed.aggregates}
+            if self.engine == "sqlite" and self.parsed.group_by:
+                # SQLite groups by sorting (a temporary B-tree) unless an index already orders the keys
+                ordered = self._index_order(self.parsed.group_by)
+                if ordered:
+                    meta["index_order"] = ordered
+                else:
+                    meta["temp_btree"] = True
+                    acost = acost + self.cost.sort(plan.rows)
             if "low_confidence" in gdetail:
                 meta["low_confidence"] = gdetail["low_confidence"]
             plan = PhysicalPlan(
@@ -382,13 +471,19 @@ class PhysicalPlanner:
                 out, ddetail = distinct_rows(self.stats, self.parsed.alias_to_table,
                                              self.parsed.projections, plan.rows, self.cfg)
             dcost = self.cost.aggregate(plan.rows, out)
+            dmeta = {k: v for k, v in ddetail.items() if k == "low_confidence"}
+            if self.engine == "sqlite":
+                dmeta["temp_btree"] = True                 # SQLite: USE TEMP B-TREE FOR DISTINCT
             plan = PhysicalPlan(
                 "Distinct", [plan], out, dcost, plan.cumulative_cost + dcost.total,
-                f"Remove duplicate output rows (~{out} distinct).",
-                {k: v for k, v in ddetail.items() if k == "low_confidence"},
+                f"Remove duplicate output rows (~{out} distinct).", dmeta,
             )
         # sort
-        if self.parsed.order_by:
+        ordered = self._index_order(self.parsed.order_by) if self.parsed.order_by and not \
+            (self.parsed.group_by or self.parsed.aggregates or self.parsed.distinct) else None
+        if ordered:
+            plan.meta["index_order"] = ordered               # rows already come out in index order
+        elif self.parsed.order_by:
             scost = self.cost.sort(plan.rows)
             plan = PhysicalPlan(
                 "Sort", [plan], plan.rows, scost, plan.cumulative_cost + scost.total,

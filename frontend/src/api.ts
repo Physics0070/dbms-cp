@@ -82,11 +82,24 @@ export class UnauthorizedError extends Error {
 export function setApiToken(t: string | null) {
   try { t ? sessionStorage.setItem("qp-token", t) : sessionStorage.removeItem("qp-token"); } catch { /* ignore */ }
 }
+/** One id per browser tab: the server keeps a separate connected database per session, so
+ *  switching databases here does not switch it for other users. */
+let memorySession: string | null = null;
+function sessionId(): string {
+  try {
+    let id = sessionStorage.getItem("qp-session");
+    if (!id) { id = crypto.randomUUID(); sessionStorage.setItem("qp-session", id); }
+    return id;
+  } catch {
+    return (memorySession ??= (crypto.randomUUID?.() ?? `s-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`));
+  }
+}
 async function authFetch(url: string, init: RequestInit = {}): Promise<Response> {
   let token: string | null = null;
   try { token = sessionStorage.getItem("qp-token"); } catch { /* ignore */ }
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
+  headers.set("X-QP-Session", sessionId());
   const r = await fetch(url, { ...init, headers });
   if (r.status === 401) {
     window.dispatchEvent(new Event("qp-unauthorized"));

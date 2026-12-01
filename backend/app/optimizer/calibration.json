@@ -1,0 +1,90 @@
+{
+  "engines": {
+    "sqlite": {
+      "weights": {
+        "statements": 0.03857682,
+        "scan_rows": 0.0,
+        "scan_pages": 0.02194391,
+        "probe_steps": 3.771e-05,
+        "probe_rows": 0.0,
+        "sort_work": 0.0,
+        "agg_rows": 3.606e-05,
+        "temp_rows": 0.0,
+        "sub_execs": 0.00220036,
+        "filter_rows": 4.243e-05,
+        "out_rows": 0.0
+      },
+      "unit": "milliseconds (median latency on the calibration machine)",
+      "fitted_on": "ecommerce_small, library_small",
+      "training_fit": {
+        "statements": 192,
+        "median_relative_error": 0.714,
+        "within_2x": 63,
+        "spearman": 0.864,
+        "rewrite_decisions_agreeing_with_measurement": "24/24"
+      },
+      "cross_validation": [
+        {
+          "held_out": "ecommerce_small",
+          "statements": 119,
+          "median_relative_error": 0.828,
+          "within_2x": 2,
+          "spearman": 0.899,
+          "rewrite_decisions_agreeing_with_measurement": "17/17"
+        },
+        {
+          "held_out": "library_small",
+          "statements": 73,
+          "median_relative_error": 1.495,
+          "within_2x": 28,
+          "spearman": 0.866,
+          "rewrite_decisions_agreeing_with_measurement": "7/7"
+        }
+      ],
+      "note": "Fitted by bench/calibrate.py. Refit on new hardware."
+    },
+    "duckdb": {
+      "weights": {
+        "statements": 5.92101025,
+        "scan_rows": 0.0,
+        "scan_pages": 0.0,
+        "probe_steps": 0.0,
+        "probe_rows": 0.00103023,
+        "sort_work": 0.0,
+        "agg_rows": 1.609e-05,
+        "temp_rows": 0.0,
+        "sub_execs": 0.0,
+        "filter_rows": 0.0,
+        "out_rows": 0.00079141
+      },
+      "unit": "milliseconds (median latency on the calibration machine)",
+      "fitted_on": "ecommerce_small, library_small",
+      "training_fit": {
+        "statements": 212,
+        "median_relative_error": 0.31,
+        "within_2x": 177,
+        "spearman": 0.646,
+        "rewrite_decisions_agreeing_with_measurement": "13/42"
+      },
+      "cross_validation": [
+        {
+          "held_out": "ecommerce_small",
+          "statements": 133,
+          "median_relative_error": 0.333,
+          "within_2x": 102,
+          "spearman": 0.606,
+          "rewrite_decisions_agreeing_with_measurement": "14/27"
+        },
+        {
+          "held_out": "library_small",
+          "statements": 79,
+          "median_relative_error": 0.268,
+          "within_2x": 61,
+          "spearman": 0.64,
+          "rewrite_decisions_agreeing_with_measurement": "6/15"
+        }
+      ],
+      "note": "Fitted by bench/calibrate.py. Refit on new hardware."
+    }
+  }
+}

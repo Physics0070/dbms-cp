@@ -159,17 +159,20 @@ def _call_openai(api_key: str, model: str, context: dict, question: Optional[str
 # Minimising what leaves the machine
 # ---------------------------------------------------------------------------
 def _strip_literals(sql: str) -> str:
+    from .safety import default_dialect
+    d = default_dialect()
     try:
-        tree = sqlglot.parse_one(sql, read="sqlite")
-        return tree.transform(lambda n: exp.Placeholder() if isinstance(n, exp.Literal) else n).sql(dialect="sqlite")
+        tree = sqlglot.parse_one(sql, read=d)
+        return tree.transform(lambda n: exp.Placeholder() if isinstance(n, exp.Literal) else n).sql(dialect=d)
     except Exception:
         return re.sub(r"'[^']*'|\b\d+(?:\.\d+)?\b", "?", sql)
 
 
 def _identifiers(sql: str) -> list[str]:
+    from .safety import default_dialect
     names: set[str] = set()
     try:
-        tree = sqlglot.parse_one(sql, read="sqlite")
+        tree = sqlglot.parse_one(sql, read=default_dialect())
         for t in tree.find_all(exp.Table):
             names.add(t.name)
             if t.alias:

@@ -638,7 +638,7 @@ function PlanTab({ r }: { r: OptimizeResult }) {
 
 const LEGEND = [
   ["SeqScan", "Seq scan"], ["IndexScan", "Index scan"], ["HashJoin", "Hash join"],
-  ["NestedLoopJoin", "Nested loop"], ["MergeJoin", "Merge join"], ["Sort", "Sort"], ["Aggregate", "Aggregate"],
+  ["NestedLoopJoin", "Nested loop"], ["AutoIndexNestedLoopJoin", "Auto-index loop"], ["MergeJoin", "Merge join"], ["Sort", "Sort"], ["Aggregate", "Aggregate"],
 ];
 function Legend() {
   return (

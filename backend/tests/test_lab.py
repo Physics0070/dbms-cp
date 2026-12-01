@@ -35,9 +35,9 @@ def test_different_results_give_no_verdict_or_percentage(ecommerce_adapter):
 
 
 def test_no_percentage_when_indistinguishable(ecommerce_adapter, monkeypatch):
-    def fake(self, sql, warmup=None, runs=None):  # identical overlapping timings
-        return {"samples_ms": [1.0, 1.1, 1.2], "min_ms": 1.0, "max_ms": 1.2, "median_ms": 1.1, "avg_ms": 1.1, "rows_returned": 1}
-    monkeypatch.setattr(type(ecommerce_adapter), "benchmark_query", fake)
+    same = {"samples_ms": [1.0, 1.1, 1.2], "min_ms": 1.0, "max_ms": 1.2, "median_ms": 1.1, "avg_ms": 1.1, "rows_returned": 1}
+    # identical overlapping timings for both sides of the interleaved run
+    monkeypatch.setattr(benchmark_lab, "interleaved_benchmark", lambda *a, **k: (dict(same), dict(same)))
     r = benchmark_lab.compare(ecommerce_adapter, BASE, SAME, runs=3)
     assert r["measured"]["verdict"] == "indistinguishable" and r["measured"]["median_change_pct"] is None
 
@@ -47,7 +47,7 @@ def test_faster_only_when_ranges_separate(ecommerce_adapter, monkeypatch):
         {"samples_ms": [10.0, 11.0, 12.0], "min_ms": 10.0, "max_ms": 12.0, "median_ms": 11.0, "avg_ms": 11.0, "rows_returned": 1},
         {"samples_ms": [2.0, 3.0, 4.0], "min_ms": 2.0, "max_ms": 4.0, "median_ms": 3.0, "avg_ms": 3.0, "rows_returned": 1},
     ])
-    monkeypatch.setattr(type(ecommerce_adapter), "benchmark_query", lambda self, sql, warmup=None, runs=None: next(calls))
+    monkeypatch.setattr(benchmark_lab, "interleaved_benchmark", lambda *a, **k: (next(calls), next(calls)))
     r = benchmark_lab.compare(ecommerce_adapter, BASE, SAME, runs=3)
     assert r["measured"]["verdict"] == "faster" and r["measured"]["median_change_pct"] > 0
 

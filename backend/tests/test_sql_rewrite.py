@@ -155,12 +155,47 @@ def test_non_equality_correlation_is_rejected(env):
     assert "not a column = outer column equality" in ctx.rejections[0].reason
 
 
-def test_outer_group_by_blocks_decorrelation(env):
+def test_grouped_query_rejects_correlation_through_an_aggregate(env):
     _, schema, _ = env
     _, ctx = apply(schema, "SELECT c.country, COUNT(*), (SELECT 1) FROM customers c GROUP BY c.country "
                            "HAVING COUNT(*) > (SELECT COUNT(*) FROM orders o WHERE o.customer_id = MIN(c.customer_id))",
                    rules.decorrelate_scalars)
-    assert any("aggregates" in r.reason for r in ctx.rejections)
+    assert not ctx.changes and any("equality" in r.reason for r in ctx.rejections)
+
+
+def test_grouped_query_rejects_correlation_on_a_non_group_key(env):
+    _, schema, _ = env
+    _, ctx = apply(schema, "SELECT c.country, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.customer_id) "
+                           "FROM customers c GROUP BY c.country", rules.decorrelate_scalars)
+    assert not ctx.changes and any("not a GROUP BY key" in r.reason for r in ctx.rejections)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT c.country, COUNT(*) AS n, (SELECT COUNT(*) FROM customers c2 WHERE c2.country = c.country "
+    "AND c2.city IS NOT NULL) AS with_city FROM customers c GROUP BY c.country",
+    "SELECT c.country, SUM((SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.customer_id)) AS n "
+    "FROM customers c GROUP BY c.country",
+])
+def test_decorrelation_inside_grouped_queries(env, sql):
+    adapter, schema, _ = env
+    ast, ctx = apply(schema, sql, rules.decorrelate_scalars, adapter)
+    assert ctx.changes
+    same(adapter, schema, sql, ast.sql(dialect="sqlite"))
+
+
+def test_correlated_in_becomes_a_semi_join(env):
+    adapter, schema, _ = env
+    sql = ("SELECT o.order_id FROM orders o WHERE o.order_id IN "
+           "(SELECT oi.order_id FROM order_items oi WHERE oi.quantity > o.customer_id % 3 AND oi.product_id = o.customer_id)")
+    ast = sqlglot.parse_one(sql, read="sqlite")
+    qualify(ast, schema)
+    ctx = Ctx(schema, adapter)
+    sites = rules.find_sites(ast, ctx)
+    assert not sites and ctx.rejections                     # non-equality correlation: kept
+    sql = "SELECT o.order_id FROM orders o WHERE o.order_id IN (SELECT oi.order_id FROM order_items oi WHERE oi.product_id = o.customer_id)"
+    out, ctx = _site(adapter, schema, sql, "semi_join")
+    assert out is not None and "DISTINCT" in out
+    same(adapter, schema, sql, out)
 
 
 def test_group_concat_is_not_decorrelated(env):
@@ -288,12 +323,30 @@ def test_engine_never_returns_an_unverified_rewrite(env, sql):
         assert r["sql"] is None
 
 
-def test_cte_is_rejected_with_a_reason(env):
+def test_single_use_cte_is_inlined_and_multi_use_cte_is_rejected(env):
     adapter, schema, stats = env
-    r = rewrite_sql(adapter, "WITH b AS (SELECT * FROM orders) SELECT * FROM b", schema, stats)
-    assert r["status"] == "unsupported" and "CTE" in r["rejections"][0]["reason"]
+    from app.optimizer.sql_rewrite.engine import inline_ctes
+    tree, changes = inline_ctes(sqlglot.parse_one(
+        "WITH b AS (SELECT * FROM orders WHERE total > 100) SELECT b.order_id FROM b", read="sqlite"))
+    assert changes and "WITH" not in tree.sql() and "FROM (SELECT" in tree.sql()
+    r = rewrite_sql(adapter, "WITH x AS (SELECT customer_id FROM orders) SELECT * FROM x a JOIN x b "
+                             "ON a.customer_id = b.customer_id", schema, stats)
+    assert r["status"] == "unsupported" and "more than once" in r["rejections"][0]["reason"]
     with pytest.raises(Unsupported):
         qualify(sqlglot.parse_one("WITH b AS (SELECT 1) SELECT * FROM b"), schema)
+
+
+def test_union_branches_are_rewritten_independently(env):
+    adapter, schema, stats = env
+    branch = ("SELECT c.customer_id, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.customer_id) AS n "
+              "FROM customers c WHERE c.country = '{}'")
+    sql = branch.format("India") + " UNION ALL " + branch.format("USA") + " ORDER BY 2 DESC"
+    r = rewrite_sql(adapter, sql, schema, stats)
+    if r["status"] == "rewritten":
+        assert any("(branch 2)" in c["name"] for c in r["changes"])
+        assert r["equivalence"]["equal"] and not r["equivalence"]["adversarial"]["failures"]
+    else:
+        assert r["status"] == "no_change"
 
 
 def test_adversarial_datasets_catch_a_wrong_rewrite(env):

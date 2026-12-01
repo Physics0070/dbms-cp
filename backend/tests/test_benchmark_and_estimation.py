@@ -14,7 +14,7 @@ from app.optimizer.sql_rewrite.cost import FEATURES, SqlCost, default_weights
 from app.optimizer.statistics import StatisticsProvider
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
-from calibrate import fit  # noqa: E402
+from calibrate import fit  # noqa: E402  (signature: fit(points))
 from workload import generate  # noqa: E402
 
 

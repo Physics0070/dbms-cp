@@ -109,7 +109,22 @@ export default function Scene({ progress, lite }: { progress: React.MutableRefOb
     function resize() {
       const w = el.clientWidth, h = el.clientHeight;
       renderer.setSize(w, h, false); renderer.domElement.style.width = "100%"; renderer.domElement.style.height = "100%";
-      camera.aspect = w / h; camera.updateProjectionMatrix();
+      camera.aspect = w / h;
+      // Wide screens (Tailwind xl): fit the plan into the space right of the text column instead of
+      // drawing it underneath the copy. The plan spans ~62% of the width centred at ~62% unshifted;
+      // zoom it to the free width and shift the view so it is centred there. Narrower screens keep
+      // the full scene and the copy gets its own backdrop (Landing.tsx).
+      const textRight = 40 + 576 + 40;                  // section padding + max-w-xl + gap
+      if (w >= 1280) {
+        const free = w - textRight - 40;
+        camera.zoom = Math.min(1, free / (0.625 * w));
+        const centre = 0.5 * w + 0.125 * w * camera.zoom;
+        camera.setViewOffset(w, h, -((textRight + w) / 2 - centre), 0, w, h);
+      } else {
+        camera.zoom = 1;
+        camera.clearViewOffset();
+      }
+      camera.updateProjectionMatrix();
     }
     resize();
     const ro = new ResizeObserver(resize); ro.observe(el);

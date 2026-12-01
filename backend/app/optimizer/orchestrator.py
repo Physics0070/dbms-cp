@@ -18,7 +18,7 @@ from .index_advisor import IndexAdvisor
 from .join_optimizer import JoinOptimizer
 from .parser import parse_query
 from .physical_plans import PhysicalPlanner
-from .rewriter import compare_benchmarks, rewrite_query, verify_equivalent
+from .rewriter import compare_benchmarks, interleaved_benchmark, rewrite_query, verify_equivalent
 from .sql_rewrite import rewrite_sql
 from .statistics import StatisticsProvider
 from .transformations import LogicalOptimizer
@@ -58,9 +58,9 @@ def _engine_report(adapter, parsed, eng: dict, logical: dict, original_benchmark
         report["engine_plan"] = [s["detail"] for s in parse_explain_query_plan(adapter.explain_query(eng["sql"]))["steps"]]
     except Exception:  # pragma: no cover
         pass
-    if run_benchmark and original_benchmark and not original_benchmark.get("error"):
+    if run_benchmark:
         try:
-            report["benchmark"] = compare_benchmarks(original_benchmark, adapter.benchmark_query(eng["sql"]))
+            report["benchmark"] = compare_benchmarks(*interleaved_benchmark(adapter, parsed.sql, eng["sql"]))
         except Exception as e:  # pragma: no cover
             report["benchmark"] = {"error": str(e)}
     return report
@@ -158,9 +158,9 @@ def _join_order_report(adapter, parsed, order, schema, logical, original_benchma
         report["engine_plan"] = [s["detail"] for s in parse_explain_query_plan(adapter.explain_query(rw.sql))["steps"]]
     except Exception:  # pragma: no cover
         pass
-    if run_benchmark and original_benchmark and not original_benchmark.get("error"):
+    if run_benchmark:
         try:
-            report["benchmark"] = compare_benchmarks(original_benchmark, adapter.benchmark_query(rw.sql))
+            report["benchmark"] = compare_benchmarks(*interleaved_benchmark(adapter, parsed.sql, rw.sql))
         except Exception as e:  # pragma: no cover
             report["benchmark"] = {"error": str(e)}
     return report
@@ -211,24 +211,30 @@ def optimize_query(
         explain_cmp = {"error": str(e), "differences": [], "engine": None}
     lap("engine_explain")
 
-    # optional application benchmark
-    benchmark = None
-    if run_benchmark:
-        try:
-            benchmark = adapter.benchmark_query(sql)
-        except Exception as e:  # pragma: no cover
-            benchmark = {"error": str(e)}
-    lap("benchmark_execution")
-
-    # reconstructed, verified optimized query
+    # reconstructed, verified optimized query. Verification runs the original once; when a verified
+    # rewrite exists and benchmarking is on, the interleaved A/B timing of original and rewrite *is*
+    # the benchmark (its original side is reported below), so the original is not timed twice.
     try:
         optimized_query = build_optimized_query(
             adapter, parsed, optimization.selected.join_order, schema, logical,
-            benchmark, run_benchmark, stats,
+            None, run_benchmark, stats,
         )
     except Exception as e:  # pragma: no cover
         optimized_query = {"status": "error", "reasons": [str(e)], "sql": None, "changes": []}
     lap("rewrite_verify_and_benchmark")
+
+    # optional application benchmark
+    benchmark = None
+    if run_benchmark:
+        ab = optimized_query.get("benchmark") or {}
+        if ab.get("original") and not ab.get("error"):
+            benchmark = {**ab["original"], "source": "original side of the interleaved A/B run with the rewrite"}
+        else:
+            try:
+                benchmark = adapter.benchmark_query(sql)
+            except Exception as e:  # pragma: no cover
+                benchmark = {"error": str(e)}
+    lap("benchmark_execution")
 
     # what-if index advisor
     index_advisor = None

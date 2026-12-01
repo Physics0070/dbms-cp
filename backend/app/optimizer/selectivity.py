@@ -75,8 +75,32 @@ class SelectivityEstimator:
         self.null_extended: dict[str, float] = {}
 
     # -- public --------------------------------------------------------------
+    def _sampled(self, preds: list, why: str) -> Optional[SelectivityEstimate]:
+        """Evaluate single-table predicates on a sample of that table (written SQL, same alias)."""
+        texts = [getattr(p, "source_sql", None) for p in preds]
+        tables = set()
+        for p in preds:
+            tables |= p.tables()
+        if not texts or None in texts or len(tables) != 1:
+            return None
+        alias = next(iter(tables))
+        if alias is None or alias not in self.alias_to_table:
+            return None
+        has_sub = any(isinstance(p, SubqueryPredicate) or "SELECT" in t.upper() for p, t in zip(preds, texts))
+        k = max(100, self.cfg.estimate_sample_rows // (10 if has_sub else 1))
+        frac = self.stats.sample_fraction(self.alias_to_table[alias], alias,
+                                          " AND ".join(f"({t})" for t in texts), k)
+        if frac is None:
+            return None
+        return SelectivityEstimate(frac, f"sampled ({k} rows)",
+                                   [why, "the sample is representative of the table"], {"sample_rows": k})
+
     def estimate(self, pred: Predicate) -> SelectivityEstimate:
         e = self._estimate(pred)
+        if e.method.startswith("default") and not isinstance(pred, (And, Or)):
+            s = self._sampled([pred], f"no statistic models this predicate ({e.method})")
+            if s is not None:
+                e = s
         col = getattr(pred, "col", None) if not isinstance(pred, Comparison) else pred.left
         u = self.null_extended.get(col.table) if isinstance(col, ColumnRef) else None
         if u and not isinstance(pred, (And, Or, SubqueryPredicate)):
@@ -167,6 +191,19 @@ class SelectivityEstimator:
             methods.append(e.method)
             assumptions += [a for a in e.assumptions if a not in assumptions]
         if len(methods) > 1:
+            # conditions on several columns of one table: measure them together on a sample, which
+            # captures correlation between the columns instead of assuming independence
+            per_table: dict = {}
+            for p in flat:
+                t = p.tables()
+                if len(t) == 1:
+                    per_table.setdefault(next(iter(t)), []).append(p)
+            multi = [ps for ps in per_table.values()
+                     if len({c.column for p in ps for c in p.columns()}) > 1 and len(ps) == len(flat)]
+            if multi:
+                s = self._sampled(multi[0], "several columns of one table: measured together, not assumed independent")
+                if s is not None:
+                    return s
             assumptions.append("independence assumption between conditions on different columns")
         return SelectivityEstimate(sel, f"and({', '.join(methods)})", assumptions).clamp()
 

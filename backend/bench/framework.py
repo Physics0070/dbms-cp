@@ -37,6 +37,11 @@ ap.add_argument("--limit", type=int, default=100, help="queries per database")
 ap.add_argument("--min-effect", type=float, default=0.03,
                 help="smallest median change reported as faster/slower (practical significance)")
 ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "results")
+ap.add_argument("--only", default="", help="comma-separated database names to run (default: all)")
+ap.add_argument("--xl", action="store_true", help="also run the 1M-order database (subset of the workload)")
+ap.add_argument("--engine", choices=["sqlite", "duckdb"], default="sqlite", help="engine the databases run on")
+ap.add_argument("--cold", action="store_true", help="also time rewrites on fresh connections (cold page cache)")
+ap.add_argument("--concurrency", type=int, default=0, help="also run the workload from N threads at once")
 ARGS = ap.parse_args()
 os.environ["SQLITE_STATEMENT_TIMEOUT_MS"] = str(ARGS.timeout_ms)   # read when settings load
 
@@ -63,6 +68,8 @@ DATABASES = [
     ("library_small", "library", dict(scale=1)),
     ("library_large", "library", dict(scale=8)),
 ]
+XL = ("ecommerce_xl", "ecommerce", dict(customer_count=50000, order_count=1000000, product_count=5000))
+XL_LIMIT = 40
 SEED = 42
 
 
@@ -76,7 +83,83 @@ def build(name: str, kind: str, args: dict) -> Path:
             seed_library(con, seed=SEED, **args)
         con.commit()
         con.close()
+    if ARGS.engine == "duckdb":
+        return to_duckdb(path)
     return path
+
+
+def to_duckdb(sqlite_path: Path) -> Path:
+    """The same database as a DuckDB file (tables created in foreign-key order, bulk-loaded via CSV)."""
+    import csv
+    import duckdb
+    from app.optimizer.sql_rewrite.verify import _topo
+    out = sqlite_path.with_suffix(".duckdb")
+    if out.exists():
+        return out
+    src = sqlite3.connect(sqlite_path)
+    ddl = dict(src.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"))
+    schema = SqliteAdapter(str(sqlite_path)).get_schema()
+    d = duckdb.connect(str(out))
+    for name in _topo(schema, list(ddl)):
+        d.execute(ddl[name])
+        rows = src.execute(f'SELECT * FROM "{name}"').fetchall()
+        if not rows:
+            continue
+        if "REFERENCES " + name in ddl[name].replace('"', ""):
+            d.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(rows[0]))})', rows)
+            continue
+        f = out.parent / f"_{name}.csv"
+        with open(f, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows([["" if v is None else v for v in r] for r in rows])
+        d.execute(f"COPY \"{name}\" FROM '{f.as_posix()}' (HEADER false, NULLSTR '')")
+        f.unlink()
+    d.close()
+    return out
+
+
+def open_adapter(path: Path):
+    if ARGS.engine == "duckdb":
+        from app.database.duckdb_adapter import DuckdbAdapter
+        return DuckdbAdapter(str(path))
+    return SqliteAdapter(str(path))
+
+
+def cold_timing(path: Path, sql: str, runs: int = 5) -> dict:
+    """Each run on a brand-new connection: SQLite's page cache starts empty (the OS file cache does not;
+    clearing it needs administrator rights)."""
+    xs = []
+    for _ in range(runs):
+        con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        t = time.perf_counter()
+        con.execute(sql).fetchall()
+        xs.append((time.perf_counter() - t) * 1000.0)
+        con.close()
+    return summary(xs)
+
+
+def concurrency_run(adapter, workload: list, threads: int) -> dict:
+    """Every workload query once per thread, `threads` threads at once, against one adapter (each
+    worker thread has its own connection). Throughput and latency vs the same work run serially."""
+    from concurrent.futures import ThreadPoolExecutor
+    qs = [q.sql for q in workload if q.shape != "mad"]
+
+    def one(sql):
+        t = time.perf_counter()
+        try:
+            adapter.execute_readonly(sql)
+            return (time.perf_counter() - t) * 1000.0
+        except Exception:
+            return None
+
+    def run(n):
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            lat = [x for x in ex.map(one, qs * n) if x is not None]
+        wall = time.perf_counter() - t0
+        return {"threads": n, "statements": len(lat), "wall_s": round(wall, 3),
+                "throughput_qps": round(len(lat) / wall, 1), "latency_median_ms": round(statistics.median(lat), 3),
+                "latency_p95_ms": round(pct(lat, 95), 3)}
+    return {"serial": run(1), "concurrent": run(threads)}
 
 
 # ------------------------------------------------------------------ statistics helpers
@@ -197,6 +280,21 @@ def run_query(adapter, q, coster) -> dict:
         row["q_error"] = round(q_error(row["est_plan"], row["actual_rows"]), 3)
         row["q_error_tree"] = round(q_error(row["est_tree"], row["actual_rows"]), 3)
     if first is None:
+        cand = oq.get("rejected_sql")
+        if oq["status"] == "unverified" and cand:
+            from app.optimizer.sql_rewrite.verify import verify_adversarial
+            adv = verify_adversarial(adapter, adapter.get_schema(), q.sql, cand, 6)
+            row["timed_out_original"] = {"candidate_sql": cand, "adversarial": adv}
+            if adv.get("datasets") and not adv["failures"]:
+                try:
+                    t = time.perf_counter()
+                    adapter.execute_readonly(cand)
+                    t1 = (time.perf_counter() - t) * 1000.0
+                    row["timed_out_original"]["rewritten"] = solo(adapter, cand, t1)
+                    row["timed_out_original"]["speedup_lower_bound"] = round(
+                        ARGS.timeout_ms / row["timed_out_original"]["rewritten"]["median_ms"], 1)
+                except Exception as e:
+                    row["timed_out_original"]["error"] = str(e)
         return row
     try:
         if oq["status"] == "rewritten":
@@ -205,6 +303,9 @@ def run_query(adapter, q, coster) -> dict:
             row["sqlite_plan_rewritten"] = [s["detail"] for s in parse_explain_query_plan(
                 adapter.explain_query(oq["sql"]))["steps"]]
             row["timing"] = ab(adapter, q.sql, oq["sql"], first)
+            if ARGS.cold and ARGS.engine == "sqlite":
+                row["timing_cold"] = {"original": cold_timing(DB_PATH[0], q.sql),
+                                      "rewritten": cold_timing(DB_PATH[0], oq["sql"])}
         else:
             row["timing"] = {"original": solo(adapter, q.sql, first)}
     except QueryTimeout:
@@ -326,6 +427,33 @@ def report(results: list[dict]) -> str:
             for r in other:
                 L.append(f"- {r['name']}: " + "; ".join(str(r[k]) for k in ("timeout", "timing_error", "error", "rewrite_status")
                                                          if k in r))
+        tos = [r for r in rows if "timed_out_original" in r]
+        if tos:
+            L += ["", "### Originals that exceeded the timeout", "",
+                  "The rewrite could not be verified on this database (the original never finished), so it is checked "
+                  "on the generated adversarial datasets only and timed against the timeout as a lower bound.", "",
+                  "| Query | Adversarial datasets passed | Rewritten median ms | Speedup (lower bound) |", "|---|---|---:|---:|"]
+            for r in tos:
+                t = r["timed_out_original"]
+                adv = t["adversarial"]
+                L.append(f"| {r['name']} | {adv.get('passed')}/{adv.get('datasets')} | "
+                         f"{t.get('rewritten', {}).get('median_ms', '—')} | "
+                         f"{'≥ ' + str(t['speedup_lower_bound']) + '×' if 'speedup_lower_bound' in t else '—'} |")
+        colds = [r for r in rows if "timing_cold" in r]
+        if colds:
+            L += ["", "### Cold page cache (fresh connection per run; OS file cache stays warm)", "",
+                  "| Query | Original median ms | Rewritten median ms |", "|---|---:|---:|"]
+            for r in colds:
+                c = r["timing_cold"]
+                L.append(f"| {r['name']} | {c['original']['median_ms']} | {c['rewritten']['median_ms']} |")
+        if db.get("concurrency"):
+            c = db["concurrency"]
+            L += ["", "### Concurrency (every query once per thread, one adapter, a connection per thread)", "",
+                  "| Threads | Statements | Wall s | Throughput q/s | Latency median / p95 ms |", "|---:|---:|---:|---:|---|"]
+            for k in ("serial", "concurrent"):
+                x = c[k]
+                L.append(f"| {x['threads']} | {x['statements']} | {x['wall_s']} | {x['throughput_qps']} | "
+                         f"{x['latency_median_ms']} / {x['latency_p95_ms']} |")
         worst = sorted([r for r in rows if "q_error" in r], key=lambda r: -r["q_error"])[:8]
         L += ["", "### Largest estimation errors", "", "| Query | Estimated | Actual | q-error |", "|---|---:|---:|---:|"]
         for r in worst:
@@ -335,14 +463,23 @@ def report(results: list[dict]) -> str:
     return "\n".join(L) + "\n"
 
 
+DB_PATH: list = [None]
+
+
 def main() -> None:
     dbs = [d for d in DATABASES if not ARGS.quick or d[0].endswith("_small")]
+    if ARGS.xl:
+        dbs.append(XL)
+    if ARGS.only:
+        keep = {x.strip() for x in ARGS.only.split(",")}
+        dbs = [d for d in dbs if d[0] in keep]
     results = []
     for name, kind, args in dbs:
         path = build(name, kind, args)
-        adapter = SqliteAdapter(str(path))
+        DB_PATH[0] = path
+        adapter = open_adapter(path)
         stats = StatisticsProvider(adapter)
-        workload = generate(adapter, stats, seed=SEED, limit=ARGS.limit)
+        workload = generate(adapter, stats, seed=SEED, limit=XL_LIMIT if name == XL[0] else ARGS.limit)
         coster = SqlCost(stats, adapter.get_schema(), get_settings())
         counts = adapter.execute_readonly("SELECT (SELECT COUNT(*) FROM " + ("orders" if kind == "ecommerce" else "books") + ")")[1][0][0]
         print(f"== {name}: {len(workload)} queries", flush=True)
@@ -359,13 +496,16 @@ def main() -> None:
         fitted = coster.weights_source
         role = "training data for the calibration" if name in fitted else (
             "held out (not used for calibration)" if fitted.startswith("calibrated") else "uncalibrated run")
-        results.append({"name": name, "schema": kind, "size": counts, "seconds": round(time.perf_counter() - t0, 1),
-                        "cost_weights": fitted, "calibration_role": role,
-                        "rows": rows, "summary": summarise(rows)})
+        entry = {"name": name, "schema": kind, "engine": ARGS.engine, "size": counts,
+                 "seconds": round(time.perf_counter() - t0, 1), "cost_weights": fitted, "calibration_role": role,
+                 "rows": rows, "summary": summarise(rows)}
+        if ARGS.concurrency > 1:
+            entry["concurrency"] = concurrency_run(adapter, workload, ARGS.concurrency)
+        results.append(entry)
         print(json.dumps(results[-1]["summary"], indent=1), flush=True)
     ARGS.out.mkdir(parents=True, exist_ok=True)
     (ARGS.out / "framework.json").write_text(json.dumps(
-        {"seed": SEED, "timeout_ms": ARGS.timeout_ms, "budget_ms": ARGS.budget_ms,
+        {"seed": SEED, "engine": ARGS.engine, "timeout_ms": ARGS.timeout_ms, "budget_ms": ARGS.budget_ms,
          "python": sys.version.split()[0], "sqlite": sqlite3.sqlite_version, "databases": results}, indent=1),
         encoding="utf-8")
     (ARGS.out / "REPORT.md").write_text(report(results), encoding="utf-8")

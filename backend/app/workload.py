@@ -63,12 +63,15 @@ def suggest_mapping(headers: list[str]) -> dict[str, Optional[str]]:
     return {f: next((low[a] for a in _HINTS[f] if a in low), None) for f in FIELDS}
 
 
-def fingerprint(sql: str) -> str:
+def fingerprint(sql: str, dialect: Optional[str] = None) -> str:
     """Normalize literals to `?` and whitespace/case so repeated patterns group together."""
+    if dialect is None:
+        from .optimizer.safety import default_dialect
+        dialect = default_dialect()
     try:
-        tree = sqlglot.parse_one(sql)
+        tree = sqlglot.parse_one(sql, read=dialect)
         tree = tree.transform(lambda n: exp.Placeholder() if isinstance(n, exp.Literal) else n)
-        return tree.sql()
+        return tree.sql(dialect=dialect)
     except Exception:
         s = re.sub(r"'(?:[^']|'')*'", "?", sql)
         s = re.sub(r"\b\d+(?:\.\d+)?\b", "?", s)

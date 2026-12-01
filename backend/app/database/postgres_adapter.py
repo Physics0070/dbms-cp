@@ -236,6 +236,14 @@ class PostgresAdapter(DatabaseAdapter):
                                       "min/max and most-common values are not collected for large tables")
 
     # -- execution -----------------------------------------------------------
+    def sample_sql(self, table: str, k: int):
+        try:
+            n = self.get_statistics(table).row_count
+        except Exception:
+            return None
+        pct = 100.0 if not n else min(100.0, max(0.01, 100.0 * k / n))
+        return f'SELECT * FROM "{table.replace(chr(34), chr(34) * 2)}" TABLESAMPLE BERNOULLI ({pct:.4f}) REPEATABLE (42)'
+
     def execute_readonly(self, sql: str, params: Optional[list] = None, limit: Optional[int] = None):
         return self._rows(sql, params, limit)
 

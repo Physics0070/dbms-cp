@@ -316,6 +316,51 @@ def verify_equivalent(adapter: DatabaseAdapter, original_sql: str, optimized_sql
     }
 
 
+def _summary(samples: list[float], rows: int, warmup: int) -> dict:
+    import statistics as st
+    xs = sorted(samples)
+    p95 = xs[max(0, min(len(xs) - 1, -(-95 * len(xs) // 100) - 1))]
+    return {
+        "label": "Application Benchmark",
+        "note": "Wall-clock execution time - NOT an optimizer cost value. Interleaved with the other "
+                "query in a randomised order each round.",
+        "warmup_runs": warmup, "measured_runs": len(samples), "rows_returned": rows,
+        "min_ms": round(xs[0], 4), "max_ms": round(xs[-1], 4), "avg_ms": round(sum(xs) / len(xs), 4),
+        "median_ms": round(st.median(xs), 4), "p95_ms": round(p95, 4),
+        "samples_ms": [round(x, 4) for x in samples],
+    }
+
+
+def interleaved_benchmark(adapter: DatabaseAdapter, a_sql: str, b_sql: str,
+                          warmup: Optional[int] = None, runs: Optional[int] = None) -> tuple[dict, dict]:
+    """Time two queries fairly: both warmed up, then one run of each per round in a random order
+    (seeded by the SQL, so a rerun repeats the same order). Running all of A before all of B lets
+    caches and machine drift favour one side; interleaving spreads them over both."""
+    import random
+    import time
+    import zlib
+    from ..config import get_settings
+    cfg = get_settings()
+    warmup = cfg.benchmark_warmup if warmup is None else warmup
+    runs = cfg.benchmark_runs if runs is None else runs
+    rng = random.Random(zlib.crc32((a_sql + "\x00" + b_sql).encode("utf-8")))
+    pair = [a_sql, b_sql]
+    for _ in range(max(0, warmup)):
+        rng.shuffle(pair)
+        for q in pair:
+            adapter.execute_readonly(q)
+    A, B, rows = [], [], {}
+    for _ in range(max(1, runs)):
+        order = [(a_sql, A, "a"), (b_sql, B, "b")]
+        rng.shuffle(order)
+        for q, sink, tag in order:
+            t = time.perf_counter()
+            _, r = adapter.execute_readonly(q)
+            sink.append((time.perf_counter() - t) * 1000.0)
+            rows[tag] = len(r)
+    return _summary(A, rows["a"], warmup), _summary(B, rows["b"], warmup)
+
+
 def compare_benchmarks(original: dict, optimized: dict) -> dict:
     """Honest timing comparison: only call it faster when the ranges do not overlap."""
     o_med, n_med = original["median_ms"], optimized["median_ms"]

@@ -7,10 +7,18 @@ involved. Its output feeds the existing **Optimized** tab (`optimized_query` in 
 | File | Role |
 |---|---|
 | `common.py` | Scope-aware column qualification (each column records which SELECT owns it, so `orders o` inside a subquery is never confused with `orders o` outside), uniqueness and join helpers |
-| `rules.py` | The transformations: preconditions, rewrite, explanation, rejection reason |
+| `rules/` | The transformations, one module per family (`predicates`, `joins`, `subqueries`, `aggregation`, `projection`); `rules.PIPELINE` declares their order and which are cost-chosen |
 | `cost.py` | SQL-level cost estimate of a candidate (derived tables, per-row correlated subqueries, SQLite's automatic indexes) |
 | `verify.py` | Bag-semantics equivalence on the connected DB and on generated adversarial databases |
 | `engine.py` | Pipeline, candidate search under a budget, output-name preservation, verification loop |
+
+## Before the pipeline
+
+- **CTE inlining.** A non-recursive CTE referenced exactly once becomes a derived table where it is used,
+  so the rules work across it. A CTE referenced more than once is rejected with the reason (inlining would
+  compute it repeatedly); SQLite already inlines single-use CTEs, so inlining alone is never reported as a gain.
+- **UNION / INTERSECT / EXCEPT.** Each SELECT branch is searched and rewritten on its own; changes are
+  labelled by branch, costs add up, and the whole statement is verified.
 
 ## Pipeline
 
@@ -79,6 +87,22 @@ shape needs derived tables, which forces materialisation), inner-join eliminatio
 unnesting of correlated `IN`, decorrelation inside aggregating outer queries, rewriting under
 `RIGHT/FULL` joins, common-subexpression extraction beyond identical subqueries.
 
+Since the first version the subquery rules also handle:
+
+- **Correlated IN** — `x IN (SELECT y … WHERE inner.k = outer.k)` in a top-level WHERE becomes a join with
+  the DISTINCT `(k, y)` pairs (a semi-join); correlated NOT IN is rejected.
+- **Subqueries in GROUP BY queries** — allowed inside an aggregate (`SUM((SELECT …))`), or outside one when
+  every correlation column is a GROUP BY key; the derived column is added to GROUP BY (fixed per group, so
+  grouping is unchanged and strict engines accept it). Correlation on a non-key column is rejected.
+
+## Engines
+
+The engine parses and writes SQL in the connected engine's dialect. On **DuckDB** it applies only rules
+that remove work (simplification, join / DISTINCT / GROUP BY elimination, pushdown, pruning): DuckDB
+decorrelates subqueries and plans semi-/anti-joins itself, and on the benchmark our structural rewrites
+were slower there in 19 of 49 measured cases while the calibrated model agreed with the measurement in
+only 13 of 42 decisions. The rules themselves stay correct on DuckDB (tested by forcing them).
+
 ## Cost model and calibration
 
 `cost.py` counts the *work* a candidate does — statements, rows scanned, pages read, B-tree probe steps
@@ -89,9 +113,10 @@ cache; an unused LEFT JOIN on a unique key costs nothing (SQLite omits it itself
 
 The weights are fitted, not guessed: `bench/calibrate.py` takes latencies measured by
 `bench/framework.py` and fits non-negative weights by least squares on relative error, written to
-`sql_rewrite/calibration.json` (unit ≈ ms on the calibration machine). They were fitted on the two
-*small* benchmark databases only; the medium and large databases are held out and reported separately
-in [backend/bench/results/REPORT.md](backend/bench/results/REPORT.md). Set `REWRITE_USE_CALIBRATION=false`
+`app/optimizer/calibration.json`, per engine (unit ≈ ms on the calibration machine). The same model and
+weights drive the plan picker ([COST_MODEL.md](COST_MODEL.md)). They were fitted on the two *small*
+benchmark databases only, with leave-one-database-out validation; the medium, large and 1M-row databases
+are held out and reported separately in [backend/bench/results/REPORT.md](backend/bench/results/REPORT.md). Set `REWRITE_USE_CALIBRATION=false`
 to fall back to the configured constants. A calibration is machine-specific: refit after moving to
 different hardware.
 
@@ -123,9 +148,17 @@ Up to three cheapest candidates are verified in order; the first that passes is 
   `EQUIVALENCE_ROW_CAP` rows are not verified, so no rewrite is shown for them.
 - **Generated adversarial databases** (`REWRITE_VERIFY_DATASETS`, default 6, plus one with every table
   empty): same DDL and constraints, tiny value domains so keys collide and rows repeat, NULLs in nullable
-  columns, foreign keys that point nowhere, randomly emptied tables, and the query's own literals mixed in.
+  columns, foreign keys that point nowhere, randomly emptied tables, and the query's own literals **with their
+  neighbours** (x > 5 meets 4, 5 and 6; x = 'a' meets 'a', 'aa' and ''), so every comparison is exercised on
+  both sides of its boundary. Built in SQLite and in DuckDB (from each engine's own DDL).
   A test (`test_adversarial_datasets_catch_a_wrong_rewrite`) confirms they expose `NOT IN` → `NOT EXISTS`
   on a nullable column, which the connected data alone does not.
+
+- **Differential fuzzing** (`tests/test_rewrite_fuzz.py`): a seeded generator writes random valid queries
+  (joins, LEFT joins, scalar aggregate and lookup subqueries, IN / correlated IN / EXISTS / NOT EXISTS /
+  NOT IN, contradictions, OR chains, DISTINCT, GROUP BY); every rewrite variant of every query — each
+  choice and each subquery option, including the off-by-default rewrites — must match the original on the
+  connected database and all generated datasets. It also asserts that every rule family was exercised.
 
 Passing is **evidence for those databases, not a proof** for all databases, and the response says so.
 Rows tied on the ORDER BY keys may come back in a different order (SQL leaves ties unspecified);
@@ -176,10 +209,17 @@ original (2.3 s for the MAD query) plus milliseconds for the generated datasets.
 
 ## Limitations
 
-- SQLite only: other engines get the analysis, not a rewrite (verification datasets are SQLite).
-- The rules cover single SELECT statements; CTEs, set operations and derived tables nested in
-  subqueries are left alone. Correlated `IN`, correlation through non-equality predicates and
-  subqueries inside aggregating outer queries are rejected with a reason.
+- Engines: queries are parsed and rewritten in the connected engine's own dialect (SQLite, DuckDB,
+  PostgreSQL, MySQL) and output names are taken from that engine. Generated adversarial datasets exist for
+  SQLite and DuckDB; on PostgreSQL and MySQL verification uses the connected database alone (the response
+  says so).
+  Engine-specific semantics are respected: integer division is folded only where it truncates (SQLite,
+  PostgreSQL), and AVG pre-aggregation is declined on PostgreSQL/MySQL, where AVG is an exact
+  NUMERIC/DECIMAL. DuckDB is tested end to end; PostgreSQL and MySQL rewrites are untested against a
+  live server (verification still guards every result). The cost model is calibrated on SQLite.
+- Not rewritten (rejected with a reason): recursive or multi-use CTEs, correlated NOT IN, correlation
+  through non-equality predicates, subqueries correlated on a non-GROUP BY column of a grouped query,
+  window-function queries, RIGHT/FULL joins around subqueries.
 - The SQL cost model is a model: one measured case (NOT IN anti-join) ran slower than estimated. The
   measured verdict is always shown above the estimate.
 - Verification is evidence on the connected and generated databases, not a proof. Generated data uses

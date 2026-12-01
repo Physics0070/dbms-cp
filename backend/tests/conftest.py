@@ -7,6 +7,10 @@ schema-agnostic.
 from __future__ import annotations
 
 import os
+
+# The suite's HTTP client is not a loopback address; path connects are tested separately.
+os.environ.setdefault("PATH_CONNECT_SCOPE", "any")
+os.environ.setdefault("STATS_PERSIST", "false")   # temporary databases: no stats files left behind
 import sqlite3
 import sys
 from pathlib import Path

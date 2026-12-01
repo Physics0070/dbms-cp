@@ -130,6 +130,11 @@ Set in `backend/.env` (see `.env.example`). Highlights:
 | `OPENAI_API_KEY` | _(empty)_ | Optional; the copilot works offline without it |
 | `MIN_ESTIMATED_GAIN_PCT` | `0.5` | A rewrite must beat your query by at least this estimate |
 | `SQLITE_STATEMENT_TIMEOUT_MS` | `30000` | Any SQLite statement running longer is interrupted |
+| `TRUSTED_PROXIES` | _(empty)_ | Reverse proxies whose `X-Forwarded-For` identifies the client for rate limiting |
+| `PATH_CONNECT_SCOPE` | `local` | Connecting by file path only from this machine unless `API_TOKEN` is set (`any` = everyone) |
+| `MAX_SESSIONS` | `64` | Browser sessions with their own connected database |
+| `STATS_SAMPLE_THRESHOLD` / `STATS_SAMPLE_ROWS` | `200000` / `20000` | Larger tables get sampled statistics |
+| `STATS_PERSIST` | `true` | Keep statistics on disk until the database file changes |
 | `REWRITE_MAX_CANDIDATES` / `REWRITE_BUDGET_MS` | `24` / `1500` | Budget for the rewrite candidate search |
 | `REWRITE_VERIFY_DATASETS` | `6` | Generated adversarial databases per verification (+1 empty) |
 | `REWRITE_USE_CALIBRATION` | `true` | Use the measured cost weights in `sql_rewrite/calibration.json` |

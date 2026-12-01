@@ -76,6 +76,12 @@ def distinct_rows(stats: StatisticsProvider, alias_to_table: dict, keys: list[st
     return out, detail
 
 
+def equi_join_selectivity(d_left: Optional[float], d_right: Optional[float]) -> float:
+    """System-R equi-join selectivity 1 / max(distinct(a), distinct(b)); unknown counts as 1.
+    The single definition used by the cardinality model and the physical planner."""
+    return 1.0 / max(d_left or 1, d_right or 1, 1)
+
+
 def outer_join_rows(join_type: str, left_rows: float, right_rows: float, matched: float,
                     d_left: Optional[float], d_right: Optional[float]) -> tuple[float, float, float, dict]:
     """Add the NULL-extended rows of an outer join to its inner-join estimate.
@@ -222,7 +228,7 @@ class CardinalityEstimator:
                 a, b = (c.left, c.right) if c.left.table in left_aliases else (c.right, c.left)
                 d_a, d_b = self._ndv(a.table, a.column), self._ndv(b.table, b.column)
                 if d_a or d_b:
-                    sel /= max(d_a or 1, d_b or 1)
+                    sel *= equi_join_selectivity(d_a, d_b)
                     methods.append("System-R equi-join (1/max(distinct))")
                 else:
                     sel *= self.cfg.default_join_selectivity

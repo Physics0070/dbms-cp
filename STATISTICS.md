@@ -42,6 +42,24 @@ falls back to min/max interpolation and says so in `method`.
 Every statistics payload is labelled **"Computed from the connected database"** with a UTC
 `collected_at` timestamp, and is cached for `STATS_CACHE_TTL` seconds.
 
+## Large tables: sampled, and kept on disk
+
+Above `STATS_SAMPLE_THRESHOLD` rows (default 200,000) SQLite statistics come from a random sample of
+`STATS_SAMPLE_ROWS` rows (20,000) fetched by rowid, instead of a `COUNT(DISTINCT …)` scan of every column:
+
+- row count stays exact (`COUNT(*)`);
+- distinct counts use the GEE estimator `sqrt(N/n)·f₁ + (values seen more than once)`; a column that is a
+  unique key (primary key, unique index) keeps its exact count;
+- null fraction, most-common values (scaled to the table) and min/max come from the sample;
+- histograms for range predicates are built from the same sample.
+
+The source is labelled ("Sampled … distinct counts estimated"). Every adapter exposes `sample_sql()`:
+SQLite rowid sampling, DuckDB `USING SAMPLE … (reservoir, 42)`, PostgreSQL `TABLESAMPLE BERNOULLI … REPEATABLE`.
+
+Statistics are persisted (`STATS_PERSIST`, under `backend/data/stats_cache/`) keyed by the database
+file's size and modification time: a restart or an expired in-memory cache reloads them instead of
+recomputing, and any change to the file invalidates them.
+
 ## Selectivity engine (`selectivity.py`)
 
 Every estimate returns `{selectivity, method, assumptions, detail}`.
@@ -79,6 +97,14 @@ and the rewrite cost model): literal comparisons on the *same* column are merged
 `x > 500 AND x < 100` is 0. Constant conditions (`1 = 1`, `2 > 3`) are evaluated by SQLite itself, and
 constant arithmetic (`500 - 1`) is folded before estimation. Conditions on different columns still
 multiply (independence). The benchmark framework found each of these as a q-error outlier.
+
+**Sample-based selectivity.** When a predicate has no statistic that models it — `LIKE`, expressions,
+a comparison with a correlated subquery, anything that would fall back to a configured default — it is
+evaluated on a cached sample of its table (`ESTIMATE_SAMPLE_ROWS`, 2,000 rows; 200 when the predicate
+contains a subquery), under a time cap (`ESTIMATE_SAMPLE_TIMEOUT_MS`). Several conditions on different
+columns of one table are measured *together* on the sample, which captures correlation between the
+columns instead of assuming independence. A sample with no match counts as half a row, not zero.
+Engines without sampling (MySQL) keep the defaults.
 
 Fallbacks (`DEFAULT_EQ_SELECTIVITY`, `DEFAULT_RANGE_SELECTIVITY`,
 `DEFAULT_JOIN_SELECTIVITY`) are configuration values, used only when statistics are
