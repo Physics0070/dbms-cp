@@ -65,16 +65,25 @@ function verdictOf(r: OptimizeResult): Verdict {
     if (bm?.verdict === "slower")
       return { headline: "Keep your original query.", tone: "warn",
         detail: `The cost model estimated a ${fmt(o.estimated.improvement_pct)}% gain, but the rewrite ran slower here. The engine's own planner already chose well.` };
+    if (o.benchmark?.error)
+      return { headline: "Benchmark unavailable.", tone: "neutral", detail: o.benchmark.error };
     if (bm)
       return { headline: "No measurable difference.", tone: "neutral",
         detail: `The estimate says ${fmt(o.estimated.improvement_pct)}%, but the measured ranges overlap, so no speedup can be claimed.` };
     return { headline: "A rewrite exists, not yet measured.", tone: "neutral",
       detail: `The cost model estimates ${fmt(o.estimated.improvement_pct)}%. That is a prediction. Turn on benchmarking and re-run to time both.` };
   }
-  if (o.status === "no_change") return { headline: "Already optimal.", tone: "neutral", detail: o.reasons[0] ?? "The cost model found no cheaper join order." };
-  if (o.status === "unsupported") return { headline: "No rewrite offered.", tone: "neutral", detail: o.reasons[0] ?? "This query shape is not rewritten." };
-  if (o.status === "rejected" || o.status === "unverified")
-    return { headline: "Rewrite withheld.", tone: "warn", detail: o.reasons[0] ?? "The rewrite could not be verified as equivalent." };
+  // A skipped rewrite is never presented as "already optimal": nothing was compared.
+  if (o.verdict === "rewrite_skipped_semantic_safety")
+    return { headline: "Rewrite skipped for semantic safety.", tone: "warn", detail: o.reasons[0] ?? "Rewriting this query could change its result." };
+  if (o.status === "no_change")
+    return { headline: "Original has the lowest estimated cost.", tone: "neutral",
+      detail: o.reasons[0] ?? "No evaluated candidate was estimated cheaper than the query as written." };
+  if (o.status === "unsupported") return { headline: "Unsupported feature: no rewrite offered.", tone: "neutral", detail: o.reasons[0] ?? "This query shape is not rewritten." };
+  if (o.status === "rejected")
+    return { headline: "Equivalence check failed: rewrite withheld.", tone: "warn", detail: o.reasons[0] ?? "The rewrite returned different results." };
+  if (o.status === "unverified")
+    return { headline: "Equivalence not verified: rewrite withheld.", tone: "warn", detail: o.reasons[0] ?? "The rewrite could not be verified as equivalent." };
   return { headline: "Rewrite unavailable.", tone: "neutral", detail: o.reasons?.[0] ?? "The optimized query could not be generated." };
 }
 
@@ -91,7 +100,7 @@ const TABS: { id: ResultTab; label: string }[] = [
 ];
 
 export default function Workspace() {
-  const { sql, setSql, examples, runOptimize, loading, error, result, benchmark, setBenchmark, tab, setTab } = useStore();
+  const { sql, setSql, examples, runOptimize, loading, status, error, result, benchmark, setBenchmark, tab, setTab } = useStore();
   const [validation, setValidation] = useState<{ valid: boolean; message: string } | null>(null);
 
   async function validate() {
@@ -141,7 +150,7 @@ export default function Workspace() {
                 {validation.valid ? "✓ " : "✕ "}{validation.message}
               </div>
             )}
-            {error && <div className="mt-2"><ErrorNote message={error} /></div>}
+            {error && status !== "error" && <div className="mt-2"><ErrorNote message={error} /></div>}
 
             <div className="mt-4">
               <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-faint">
@@ -165,11 +174,23 @@ export default function Workspace() {
 
       {/* RIGHT: verdict first, then the evidence, then detail. */}
       <div className="min-w-0 p-4 sm:p-5">
-        {loading && !result && <Sec bodyClass="p-0"><Loading label="Discovering schema, computing statistics and costing plans…" /></Sec>}
-        {!loading && !result && !error && <Onboarding />}
+        {status === "loading" && <div data-testid="result-loading"><Sec bodyClass="p-0"><Loading label="Discovering schema, computing statistics and costing plans…" /></Sec></div>}
+        {status === "idle" && <Onboarding />}
+        {status === "error" && (
+          <div data-testid="result-error" role="alert">
+            <Sec title="Optimization failed"><ErrorNote message={error ?? "The request failed."} />
+              <p className="mt-2 text-sm text-muted">No result is shown for this query. Fix it, or try another, and run Optimize again.</p>
+            </Sec>
+          </div>
+        )}
 
-        {result && (
-          <div className="animate-slide-up space-y-5">
+        {status === "success" && result && (
+          <div className="animate-slide-up space-y-5" data-testid="result" data-result-sql={result.sql}>
+            {result.sql.trim() !== sql.trim() && (
+              <div data-testid="stale-note" className="border border-warn px-3 py-2 text-sm text-warn">
+                These results are for a previous version of the query. Run Optimize to analyse the current one.
+              </div>
+            )}
             <VerdictBlock r={result} onJump={setTab} />
 
             <div>
@@ -342,7 +363,10 @@ function VerdictBlock({ r, onJump }: { r: OptimizeResult; onJump: (t: ResultTab)
             <div className="grid grid-cols-2 gap-4">
               <Fig label="Plan cost" value={fmt(s.selected_total_cost)} tone="accent" big />
               <Fig label="Est. rows" value={fmt(s.estimated_cardinality, 0)} big />
-              <Fig label="Candidates" value={fmt(s.candidate_count, 0)} sub={`${fmt(s.join_orders_considered, 0)} join orders`} />
+              {r.optimization.search_space?.plans_evaluated != null
+                ? <Fig label="Plans costed" value={fmt(r.optimization.search_space.plans_evaluated, 0)}
+                    sub={`${fmt(r.optimization.search_space.join_orders_enumerated ?? 0, 0)} join orders · ${fmt(r.optimization.search_space.displayed ?? 0, 0)} shown`} />
+                : <Fig label="Candidates" value={fmt(s.candidate_count, 0)} sub={`${fmt(s.join_orders_considered, 0)} join orders`} />}
               <Fig label="Optimize time" value={`${fmt(r.optimization_time_ms)}ms`} sub="pipeline, not query time" />
             </div>
             <div className="mt-4 border-t border-line pt-3">
@@ -444,11 +468,12 @@ function OptimizedTab({ r }: { r: OptimizeResult }) {
   }
 
   if (o.status === "no_change" || o.status === "unsupported") {
-    const already = o.status === "no_change";
+    const skipped = o.verdict === "rewrite_skipped_semantic_safety";
+    const already = o.status === "no_change" && !skipped;
     return (
       <Sec title={<div className="flex items-center gap-2">
-        {already ? "Already optimal" : "Not rewritten"}
-        <Badge tone={already ? "ok" : "warn"}>{already ? "no change needed" : "unsupported"}</Badge>
+        {already ? "Lowest estimated cost as written" : skipped ? "Rewrite skipped" : "Not rewritten"}
+        <Badge tone={already ? "ok" : "warn"}>{already ? "no cheaper candidate" : skipped ? "semantic safety" : "unsupported"}</Badge>
       </div>}>
         <div className="space-y-3">
           <ul className="space-y-1.5 text-sm">
@@ -601,15 +626,23 @@ function OptimizedTab({ r }: { r: OptimizeResult }) {
       {o.engine_plan && (
         <div>
           <button className="btn btn-subtle !px-0 text-xs" onClick={() => setShowEngine((v) => !v)}>
-            {showEngine ? "▾" : "▸"} SQLite query plan for the optimized SQL
+            {showEngine ? "▾" : "▸"} Engine's own query plans (EXPLAIN): original vs optimized
           </button>
           {showEngine && (
-            <ol className="mt-2 space-y-1">
-              {o.engine_plan.map((d, i) => (
-                <li key={i} className="bg-panel-2 px-2.5 py-1.5 font-mono text-2xs text-muted">{d}</li>
+            <div className="mt-2 grid gap-3 md:grid-cols-2">
+              {([["Original", o.original_engine_plan], ["Optimized", o.engine_plan]] as const).map(([label, steps]) => (
+                <div key={label}>
+                  <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.14em] text-faint">{label}</div>
+                  {steps?.length ? (
+                    <ol className="space-y-1">
+                      {steps.map((d, i) => <li key={i} className="bg-panel-2 px-2.5 py-1.5 font-mono text-2xs text-muted">{d}</li>)}
+                    </ol>
+                  ) : <p className="text-2xs text-faint">Not available.</p>}
+                </div>
               ))}
-            </ol>
+            </div>
           )}
+          <p className="mt-1 text-2xs text-faint">Reported by the database engine; separate from QueryPilot's modelled plan.</p>
         </div>
       )}
     </div>

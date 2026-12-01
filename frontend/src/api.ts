@@ -44,8 +44,18 @@ export interface OptimizedQuery {
   benchmark: {
     original: any; optimized: any; median_change_pct: number;
     verdict: "faster" | "slower" | "indistinguishable"; note: string; error?: string;
+    break_even_executions?: number | null; break_even_note?: string;
   } | null;
   engine_plan: string[] | null;
+  /** the engine's own EXPLAIN for the original statement, shown beside engine_plan */
+  original_engine_plan?: string[] | null;
+  /** one outcome state (see backend VERDICTS) and its label */
+  verdict?: "rewrite_measured_faster" | "original_measured_faster" | "no_clear_difference"
+    | "rewrite_estimated_cheaper" | "original_lowest_estimated_cost" | "rewrite_skipped_semantic_safety"
+    | "unsupported_feature" | "equivalence_failed" | "equivalence_incomplete" | "benchmark_unavailable"
+    | "optimization_failed";
+  verdict_label?: string;
+  skip?: string;
 }
 
 export interface OptimizeResult {
@@ -57,6 +67,10 @@ export interface OptimizeResult {
     method: string; join_orders_considered: number; relations: string[];
     selected_total_cost: number; reason: string;
     selected: Candidate; candidates: Candidate[];
+    search_space?: {
+      join_orders_enumerated?: number; plans_evaluated?: number; plans_pruned?: number;
+      distinct_retained?: number; displayed?: number; pruned?: string[]; strategy?: string;
+    };
   };
   logical_optimization: {
     original_tree: any; optimized_tree: any;

@@ -40,12 +40,13 @@ test.describe("landing", () => {
 });
 
 test.describe("database upload", () => {
-  test("a valid SQLite upload switches the schema", async ({ page, request }) => {
+  test("a valid SQLite upload switches the schema", async ({ page }) => {
     await page.goto("/app");
     await openDbPopover(page);
     await page.locator("#db-upload").setInputFiles({ name: "widgets.db", mimeType: "application/octet-stream", buffer: makeWidgetsDb() });
-    await expect.poll(() => tables(request)).toEqual(["widgets"]);
-    // the upload triggers a page reload; retry the navigation if it races with it
+    // Each browser tab has its own session database, so the shared API client (no session header) still
+    // sees the demo database: assert through the page, which carries the session.
+    // The upload triggers a page reload; retry the navigation if it races with it.
     await expect(async () => { await page.goto("/app/schema"); }).toPass();
     await expect(page.locator(".react-flow__node")).toHaveCount(1);
     await expect(page.locator(".react-flow__node").first()).toContainText("widgets");

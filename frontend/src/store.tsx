@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api, Example, OptimizeResult } from "./api";
 
 export type ResultTab =
@@ -9,6 +9,8 @@ interface Store {
   setSql: (s: string) => void;
   examples: Example[];
   result: OptimizeResult | null;
+  /** idle: nothing run yet; loading: a request is in flight; success / error: outcome of the latest request */
+  status: "idle" | "loading" | "success" | "error";
   loading: boolean;
   error: string | null;
   benchmark: boolean;
@@ -27,7 +29,8 @@ export function OptimizerProvider({ children }: { children: React.ReactNode }) {
   const [sql, setSql] = useState<string>(() => localStorage.getItem("sql") || "");
   const [examples, setExamples] = useState<Example[]>([]);
   const [result, setResult] = useState<OptimizeResult | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [status, setStatus] = useState<Store["status"]>("idle");
+  const latest = useRef(0);   // id of the newest request; responses to older ones are ignored
   const [error, setError] = useState<string | null>(null);
   const [benchmark, setBenchmark] = useState(true);
   const [tab, setTab] = useState<ResultTab>("summary");
@@ -57,23 +60,33 @@ export function OptimizerProvider({ children }: { children: React.ReactNode }) {
       setError("Enter a SELECT query to optimize.");
       return;
     }
-    setLoading(true);
+    const id = ++latest.current;
+    // A new run invalidates the previous result at once: it must never be shown as the outcome
+    // of this query, whether the run succeeds, fails or is overtaken by a newer one.
+    setResult(null);
     setError(null);
+    setStatus("loading");
     try {
       localStorage.setItem("sql", sql);
       const r = await api.optimize(sql, { benchmark, index_advisor: true });
+      if (id !== latest.current) return;
       setResult(r);
+      setStatus("success");
       setTab("summary");
     } catch (e: any) {
+      if (id !== latest.current) return;
       setError(e.message || String(e));
-    } finally {
-      setLoading(false);
+      setStatus("error");
     }
   }, [sql, benchmark]);
 
   const value: Store = {
-    sql, setSql, examples, result, loading, error, benchmark, setBenchmark, runOptimize,
-    loadResult: (r, t = "summary") => { setResult(r); if (r?.sql) setSql(r.sql); setTab(t); },
+    sql, setSql, examples, result, status, loading: status === "loading", error, benchmark, setBenchmark, runOptimize,
+    loadResult: (r, t = "summary") => {
+      latest.current++;          // a result opened from history replaces any run still in flight
+      setResult(r); setError(null); setStatus("success");
+      if (r?.sql) setSql(r.sql); setTab(t);
+    },
     tab, setTab,
     theme, toggleTheme: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
   };
