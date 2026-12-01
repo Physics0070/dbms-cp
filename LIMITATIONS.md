@@ -10,6 +10,12 @@
   first use per column) for ranges. No multi-column or cross-column correlation statistics.
 
 **Selectivity & cardinality**
+- **CTEs and FROM subqueries** are analysed as *virtual relations*: row counts and column statistics are
+  estimated from the definition (not read from the database), and building them is costed. A filter on an
+  aggregate column of a CTE (`HAVING`-like) has no statistics and uses the configured default (a 55-row
+  estimate for 159 actual in the benchmark workload). Recursive CTEs are estimated from the anchor part
+  only (a lower bound, flagged in `analysis_notes`); a recursive CTE with no anchor is reported as
+  unsupported. Join-order rewriting is not applied across them (the rewrite engine inlines single-use CTEs).
 - Conditions on several columns of one table are measured together on a sample, but conditions
   across *different* tables are still assumed independent: `orders WHERE customer_id IN (customers
   in one country)` assumes that country's customers order like everyone else (demo DB:

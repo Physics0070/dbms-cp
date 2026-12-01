@@ -143,6 +143,18 @@ milliseconds, and are labelled as estimates.
 
 Up to three cheapest candidates are verified in order; the first that passes is returned.
 
+- **Bag semantics, ordering, ties.** Duplicates and NULLs are counted. Row order is part of the result only
+  under a top-level `ORDER BY`. If the two row sequences differ, both statements are re-run with their sort
+  keys appended as columns: the sequence of keys must be identical and each row must carry the same keys
+  (the candidate may add tie-breakers, never drop a key). Rows tied on every key may come back in any
+  order, as SQL allows; with `LIMIT`/`OFFSET` a tie at the cut changes which rows appear, so the sets must
+  match too. If the keys cannot be compared the rewrite is rejected, never accepted.
+- **Nondeterministic expressions** (`RANDOM()`, `NOW()`, `CURRENT_TIMESTAMP`, `datetime('now')`, `UUID()` …)
+  have no single result to compare against, so such queries are not rewritten (verdict: *rewrite skipped
+  for semantic safety*).
+- **Incomplete is not equal.** A result over the row cap, or an execution that fails, is reported as
+  *equivalence not verified*, never as a pass.
+
 - **Connected database:** both queries run; same column names, same order, same multiset of rows
   (duplicates and NULLs counted; floats compared to 12 significant digits). Results over
   `EQUIVALENCE_ROW_CAP` rows are not verified, so no rewrite is shown for them.
@@ -206,6 +218,23 @@ The previous rewriter (join-order pinning only) produced a rewrite for none of t
 executes the original query once more on the connected database, so its cost equals one run of the
 original (2.3 s for the MAD query) plus milliseconds for the generated datasets. That is included in
 `optimization_time_ms`; `optimized_query.rewrite_timings_ms` breaks it down.
+
+## Verdicts
+
+The optimized-query block carries one `verdict`: `rewrite_measured_faster`, `original_measured_faster`,
+`no_clear_difference` (ranges overlap), `rewrite_estimated_cheaper` (not measured),
+`original_lowest_estimated_cost` (nothing evaluated was cheaper), `rewrite_skipped_semantic_safety`,
+`unsupported_feature`, `equivalence_failed`, `equivalence_incomplete`, `benchmark_unavailable`,
+`optimization_failed`. A skipped rewrite is never reported as "already optimal": nothing was compared.
+`LIMIT`/`OFFSET` without `ORDER BY` is skipped (any subset is a valid answer, so a different plan may return
+different rows); with `ORDER BY` the join order may be rewritten and the rewrite must return exactly the same
+rows in exactly the same order.
+
+Benchmarks report median, mean, min, max, standard deviation and p95 over interleaved, randomized rounds,
+state their cache condition (warm: warm-up runs first; caches are not cleared), and give a break-even count
+(executions needed to repay the optimizer's own analysis time) only when the rewrite is measurably faster.
+The engine's own `EXPLAIN` for the original and the rewritten statement is shown side by side, separate from
+QueryPilot's modelled plan.
 
 ## Limitations
 
