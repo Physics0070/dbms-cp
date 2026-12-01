@@ -4,8 +4,13 @@
 
 A SQL query optimizer and performance workbench for any SQLite database. Paste a query
 and it shows how a cost-based optimizer would execute it, compares the alternatives,
-suggests a reordered query when the cost model finds one, **checks that the rewrite returns
-the same rows, measures both, and tells you honestly whether it helped.**
+**rewrites the SQL itself** (subquery decorrelation, semi-/anti-joins, join and DISTINCT
+elimination, pre-aggregation, predicate simplification), **checks that the rewrite returns the
+same rows, measures both, and tells you honestly whether it helped.**
+
+On a 5-table "everything at once" query it turns a 2.3 s query into a 4.8 ms one, verified
+row-for-row; across 415 generated benchmark queries, 58 of 74 rewrites measured faster and
+2 slower ([BENCHMARKS.md](BENCHMARKS.md)).
 
 ![QueryPilot AI workspace](docs/screenshots/01-workspace.jpg)
 
@@ -20,23 +25,23 @@ For a read-only `SELECT`, the backend:
 
 1. **Discovers the schema** (tables, columns, keys, indexes, foreign keys).
 2. **Computes statistics** from the live data (row counts, distinct values, nulls, min/max,
-   most-common values).
+   most-common values, equi-depth histograms).
 3. **Parses** the SQL with `sqlglot` into a relational-algebra tree.
-4. **Estimates** selectivity and cardinality, then **costs** candidate physical plans with an
-   explicit, documented cost model ([COST_MODEL.md](COST_MODEL.md)).
+4. **Estimates** selectivity and cardinality (histograms, semi-/anti-join and outer-join
+   estimates, interval-aware conjunctions), then **costs** candidate physical plans with an
+   explicit, documented cost model ([COST_MODEL.md](COST_MODEL.md), [STATISTICS.md](STATISTICS.md)).
 5. **Picks the cheapest plan** and explains why it won.
-6. **Rewrites the SQL** — decorrelates subqueries, turns EXISTS/NOT EXISTS into semi-/anti-joins,
-   removes redundant joins, DISTINCT and predicates, pre-aggregates before joins — and **verifies**
-   the rewrite returns the same rows on your database and on generated adversarial databases
+6. **Rewrites the SQL** with deterministic, AST-based rules — decorrelates correlated subqueries
+   into grouped derived tables, turns EXISTS/NOT EXISTS into semi-/anti-joins, removes redundant
+   LEFT JOINs, DISTINCT, GROUP BY and predicates, pre-aggregates before joins — chooses between
+   candidates with a cost model calibrated on measured latencies, and **verifies** the rewrite
+   returns the same rows on your database and on generated adversarial databases (NULLs,
+   duplicates, empty tables). Unsafe rewrites are rejected with the reason
    ([REWRITE_ENGINE.md](REWRITE_ENGINE.md)).
 7. **Benchmarks** the original and the rewrite and reports *faster / slower / no measurable
    difference* — never a speedup the measurements don't support.
 8. **Compares with SQLite's own `EXPLAIN QUERY PLAN`**, advises on hypothetical indexes, and
    explains the result with an optional AI copilot (works offline without a key).
-
-Measured across 5 databases and 415 generated queries: 74 verified rewrites — 58 faster,
-12 indistinguishable, 2 slower; q-error geomean 1.05–1.13 on databases held out from calibration.
-See [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Being honest about results
 
@@ -49,7 +54,9 @@ when forced on SQLite. The UI therefore leads with the measurement:
 - **Estimated** (cost model) and **Measured** (wall-clock) are always labelled and never mixed.
 - A rewrite is shown only if the database confirms it returns the same columns and rows
   *on this data* (evidence, not a proof for every database).
-- "Faster" or "slower" is only claimed when the measured ranges don't overlap.
+- "Faster" or "slower" is only claimed when the measured ranges don't overlap (in the app), or
+  when a bootstrap 95% confidence interval excludes "no change" (in the benchmark framework).
+- Rewrites that benchmarks showed to lose (IN → EXISTS, NOT IN → anti-join) are off by default.
 - If the query is already optimal, it says so.
 - The estimated gain is measured against **your query as written**, not a strawman.
 
@@ -66,6 +73,30 @@ when forced on SQLite. The UI therefore leads with the measurement:
 **Schema** — discovered dynamically from whichever database is connected.
 
 ![Schema](docs/screenshots/05-schema.jpg)
+
+## Benchmarks
+
+`backend/bench/framework.py` generates 50–100 queries per database from its schema (27 query
+shapes), runs them on three e-commerce sizes and two library sizes, and reports estimation
+q-error, interleaved A/B latency (median, p95, confidence interval), planning overhead, SQLite's
+own plan next to the optimizer's, and how well the cost model ranks real latencies.
+
+| Database | Queries | q-error geomean | Rewrites: faster / same / slower | Speedup geomean | Overhead median |
+|---|---:|---:|---|---:|---:|
+| e-commerce, 2k orders | 100 | 1.12 | 16 / 3 / 0 | 11.9× | 1.5 ms |
+| e-commerce, 8k orders *(held out)* | 100 | 1.13 | 15 / 3 / 1 | 12.2× | 1.3 ms |
+| e-commerce, 40k orders *(held out)* | 100 | 1.07 | 10 / 3 / 1 | 7.0× | 1.5 ms |
+| library, 300 books | 63 | 1.06 | 9 / 1 / 0 | 4.1× | 1.0 ms |
+| library, 2.4k books *(held out)* | 59 | 1.05 | 8 / 2 / 0 | 12.1× | 1.1 ms |
+
+*Held out*: not used to calibrate the cost model. Method, findings and remaining issues:
+[BENCHMARKS.md](BENCHMARKS.md); every query: [backend/bench/results/REPORT.md](backend/bench/results/REPORT.md).
+
+```bash
+cd backend
+python bench/framework.py            # full run (~20 min) -> bench/results/REPORT.md
+python bench/framework.py --quick    # small databases only
+```
 
 ## Quick start
 
@@ -98,6 +129,11 @@ Set in `backend/.env` (see `.env.example`). Highlights:
 | `ALLOW_INDEX_CREATION` | `false` | Databases are opened **read-only** unless this is `true` |
 | `OPENAI_API_KEY` | _(empty)_ | Optional; the copilot works offline without it |
 | `MIN_ESTIMATED_GAIN_PCT` | `0.5` | A rewrite must beat your query by at least this estimate |
+| `SQLITE_STATEMENT_TIMEOUT_MS` | `30000` | Any SQLite statement running longer is interrupted |
+| `REWRITE_MAX_CANDIDATES` / `REWRITE_BUDGET_MS` | `24` / `1500` | Budget for the rewrite candidate search |
+| `REWRITE_VERIFY_DATASETS` | `6` | Generated adversarial databases per verification (+1 empty) |
+| `REWRITE_USE_CALIBRATION` | `true` | Use the measured cost weights in `sql_rewrite/calibration.json` |
+| `REWRITE_IN_TO_EXISTS` / `REWRITE_NOT_IN_ANTI_JOIN` | `false` | Rewrites that benchmarks showed to lose |
 | cost-model constants | see `.env.example` | I/O, CPU, rows-per-page and fallback selectivities |
 
 ## Tests
@@ -106,10 +142,13 @@ Set in `backend/.env` (see `.env.example`). Highlights:
 cd backend && pytest -q
 ```
 
-Covers parsing, safety, schema discovery, statistics, selectivity, cardinality, cost, join
-ordering, plans, rewriting and equivalence checking, the HTTP API, database switching, the
-read-only guarantee, concurrency, determinism across hash seeds, and a database with
-awkward identifiers — on more than one schema.
+319 tests (25 more run only against live MySQL/PostgreSQL). They cover parsing and semantic
+checks, safety, schema discovery, statistics and histograms, selectivity and cardinality (checked
+against actual row counts), cost, join ordering, plans, every rewrite rule (applied and rejected),
+equivalence verification on adversarial data (including a deliberately wrong rewrite it must
+catch), the MAD regression query, the benchmark workload generator and cost calibration, the
+statement timeout, the HTTP API, database switching, the read-only guarantee, concurrency,
+determinism across hash seeds, and awkward identifiers — on more than one schema.
 
 ## Documentation
 
@@ -118,6 +157,8 @@ awkward identifiers — on more than one schema.
 | [SETUP.md](SETUP.md) | Install and run |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Modules and data flow |
 | [OPTIMIZER.md](OPTIMIZER.md) | Parsing, plans, rewrite and verification |
+| [REWRITE_ENGINE.md](REWRITE_ENGINE.md) | SQL-to-SQL rewrite rules, preconditions, verification, calibration |
+| [BENCHMARKS.md](BENCHMARKS.md) | Benchmark framework, results, what it found |
 | [COST_MODEL.md](COST_MODEL.md) | Every cost formula |
 | [STATISTICS.md](STATISTICS.md) | How statistics and selectivity work |
 | [DATABASES.md](DATABASES.md) | Database support and the adapter layer |
