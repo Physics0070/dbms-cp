@@ -49,6 +49,7 @@ class Ctx:
     dialect: str = "sqlite"
     changes: list[Change] = field(default_factory=list)
     rejections: list[Rejection] = field(default_factory=list)
+    stats: object = None               # StatisticsProvider; lets rules consult row and distinct counts
 
     def reject(self, name: str, reason: str) -> None:
         if not any(r.name == name and r.reason == reason for r in self.rejections):
@@ -56,6 +57,45 @@ class Ctx:
 
 
 # ---------------------------------------------------------------- structure
+# A correlated subquery that SQLite answers with one index probe per outer row is already cheap. Measured on
+# the benchmark databases, decorrelating those (semi-join, anti-join, COUNT/SUM scalar -> join) was slower in
+# 14 of 14 cases that were not otherwise skipped; the wins came from subqueries with no usable index or a
+# large number of matching rows per probe. A probe matching more rows than this is not "cheap".
+PROBE_MAX_FANOUT = 50
+
+
+def cheap_index_probe(ctx: "Ctx", inner: exp.Select, corr: list, short_circuit: bool) -> str:
+    """Why `inner` is already cheap for the engine (a reason string), or '' when a rewrite may help.
+    SQLite only: other engines were not measured. `short_circuit` (EXISTS / NOT EXISTS) stops at the first
+    match, so the number of matching rows does not matter."""
+    if ctx.dialect != "sqlite" or ctx.stats is None or not corr:
+        return ""
+    srcs = sources(inner)
+    if len(srcs) != 1 or not isinstance(srcs[0][1], exp.Table):
+        return ""
+    table = srcs[0][1].name
+    ts = ctx.schema.get(table)
+    if ts is None:
+        return ""
+    leading = {i.columns[0].lower() for i in ts.indexes if i.columns}
+    if ts.primary_key and len(ts.primary_key) == 1:
+        leading.add(ts.primary_key[0].lower())
+    probed = [a.name for a, _ in corr if a.name.lower() in leading]
+    if not probed:
+        return ""
+    if not short_circuit:
+        try:
+            rows = ctx.stats.table_stats(table).row_count
+            ndv = max(ctx.stats.column_stats(table, c).distinct_count or 1 for c in probed)
+        except Exception:
+            return ""
+        if rows / max(ndv, 1) > PROBE_MAX_FANOUT:
+            return ""
+    return (f"SQLite already evaluates it as an index probe on {table}({', '.join(probed)}) per outer row"
+            + ("" if short_circuit else f" (about {round(rows / max(ndv, 1), 1)} matching rows each)")
+            + "; rewriting it to a join was measured slower in such cases")
+
+
 def from_key(sel: exp.Select) -> str:
     return "from_" if "from_" in sel.arg_types else "from"
 

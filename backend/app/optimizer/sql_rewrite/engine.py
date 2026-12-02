@@ -76,7 +76,7 @@ class Engine:
     # one candidate = the rule pipeline under a set of choices
     def build(self, original: exp.Select, choices: dict) -> tuple[exp.Select, Ctx, list]:
         ast = original.copy()
-        ctx = Ctx(self.schema, self.adapter, self.dialect)
+        ctx = Ctx(self.schema, self.adapter, self.dialect, stats=self.stats)
         qualify(ast, self.schema)
         sites: list = []
         for rule in rules.PIPELINE:
@@ -248,7 +248,7 @@ class Engine:
                 cost += best["cost"]
                 for ch in best["ctx"].changes:
                     changes.append(rules.Change(f"{ch.name} (branch {i + 1})", ch.what, ch.why, ch.tradeoff))
-            ctx = Ctx(self.schema, self.adapter, self.dialect)
+            ctx = Ctx(self.schema, self.adapter, self.dialect, stats=self.stats)
             ctx.changes = changes
             ranked = [{"ast": combined, "ctx": ctx, "cost": cost}] if changes else []
             out["candidates"] = [{"transformations": [ch.name for ch in changes], "estimated_cost": round(cost, 4),

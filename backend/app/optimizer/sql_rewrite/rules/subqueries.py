@@ -3,6 +3,7 @@ IN / EXISTS / NOT EXISTS / NOT IN in WHERE -> semi-/anti-joins."""
 from __future__ import annotations
 
 from ._shared import *  # noqa: F401,F403
+from ..common import cheap_index_probe
 
 
 @dataclass
@@ -101,6 +102,9 @@ def _analyse_scalar(sq: exp.Subquery, sel: exp.Select, ctx: Ctx) -> tuple[Option
         return None, why
     if not corr:
         return None, "it is uncorrelated (SQLite evaluates it once already)"
+    cheap = cheap_index_probe(ctx, inner, corr, short_circuit=False)
+    if cheap:
+        return None, cheap
     expr = inner.expressions[0]
     expr = expr.this if isinstance(expr, exp.Alias) else expr
     aggs = direct_aggregates(inner)
@@ -466,6 +470,10 @@ def find_sites(sel: exp.Select, ctx: Ctx) -> list[Site]:
                     ctx.reject("Semi/anti-join", f"{label} kept: " + (
                         "a correlated NOT IN is not rewritten (NULL semantics per outer row)" if neg else why2) + ".")
                     continue
+                cheap = cheap_index_probe(ctx, inner, corr, short_circuit=True)
+                if cheap:
+                    ctx.reject("Semi/anti-join", f"{label} kept: {cheap}.")
+                    continue
                 sites.append(Site(i, "in_corr", ["keep", "semi_join"], label))
                 continue
             if not neg:
@@ -492,6 +500,10 @@ def find_sites(sel: exp.Select, ctx: Ctx) -> list[Site]:
                 continue
             if not corr:
                 continue                     # uncorrelated: evaluated once, nothing to unnest
+            cheap = cheap_index_probe(ctx, inner, corr, short_circuit=True)
+            if cheap:
+                ctx.reject("Semi/anti-join", f"{label} kept: {cheap}.")
+                continue
             sites.append(Site(i, "not_exists" if neg else "exists",
                               ["keep", "anti_join" if neg else "semi_join"], label))
     return sites

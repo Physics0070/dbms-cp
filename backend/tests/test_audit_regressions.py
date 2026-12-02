@@ -215,3 +215,17 @@ def test_api_reports_unsupported_and_unsafe_distinctly(ecommerce_adapter, tmp_pa
     assert r.status_code == 422 and "Not supported by the optimizer" in r.json()["detail"]
     assert client.post("/api/optimize", json={"sql": "DROP TABLE orders"}).status_code == 400
     set_adapter(None)
+
+
+# ------------------------------------------------------------------ index-probe policy
+def test_indexed_correlated_subquery_is_left_to_sqlite(ecommerce_adapter):
+    """NOT EXISTS probing an indexed column is already one index probe per outer row on SQLite; turning it into
+    an anti-join measured slower in every benchmark case, so it is kept and the reason is reported."""
+    ixs = {tuple(i.columns[:1]) for i in ecommerce_adapter.get_schema()["order_items"].indexes}
+    if ("order_id",) not in ixs:
+        pytest.skip("fixture has no index on order_items(order_id)")
+    r = opt(ecommerce_adapter, "SELECT o.order_id FROM orders o WHERE NOT EXISTS "
+                               "(SELECT 1 FROM order_items oi WHERE oi.order_id = o.order_id)")
+    oq = r["optimized_query"]
+    assert oq["sql"] is None
+    assert any("index probe" in x for x in oq["reasons"])
