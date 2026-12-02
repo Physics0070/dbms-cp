@@ -12,8 +12,8 @@ elimination, pre-aggregation, predicate simplification), **checks that the rewri
 same rows, measures both, and tells you honestly whether it helped.**
 
 On a 5-table "everything at once" query it turns a 2.3 s query into a 4.8 ms one, verified
-row-for-row; across 415 generated benchmark queries, 58 of 74 rewrites measured faster and
-2 slower ([BENCHMARKS.md](BENCHMARKS.md)).
+row-for-row; across 422 generated benchmark queries, 52 of 84 rewrites measured faster and
+6 slower ([BENCHMARKS.md](BENCHMARKS.md)).
 
 ![QueryPilot AI workspace](docs/screenshots/01-workspace.jpg)
 

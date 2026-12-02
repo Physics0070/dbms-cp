@@ -23,22 +23,34 @@ Everything here is measured, on databases anyone can regenerate (`seed 42`). Ful
 6. **Cost-model validity** — Spearman rank correlation between the rewrite cost model's estimate and
    measured latency.
 
-## Results (final run)
+## Results (latest run, after the correctness audit)
 
 | Database | Rows | Role | Queries | q-error geomean / p90 / max | ≤2× | Rewrites (faster / same / slower) | Speedup geomean | Cost↔latency ρ | Overhead median / p95 ms |
 |---|---:|---|---:|---|---:|---|---:|---:|---|
-| ecommerce_small | 2,000 orders | calibration | 100 | 1.12 / 1.24 / 10.8 | 95/100 | 19 (16 / 3 / 0) | 11.9× | 0.92 | 1.5 / 4.2 |
-| ecommerce_medium | 8,000 orders | **held out** | 100 | 1.13 / 1.49 / 15.3 | 94/99 | 20 (15 / 3 / 1) | 12.2× | 0.92 | 1.3 / 3.7 |
-| ecommerce_large | 40,000 orders | **held out** | 100 | 1.07 / 1.11 / 5.8 | 90/94 | 15 (10 / 3 / 1) | 7.0× | 0.91 | 1.5 / 8.4 |
-| library_small | 300 books | calibration | 63 | 1.06 / 1.11 / 2.0 | 63/63 | 10 (9 / 1 / 0) | 4.1× | 0.86 | 1.0 / 2.7 |
-| library_large | 2,400 books | **held out** | 59 | 1.05 / 1.09 / 1.9 | 59/59 | 10 (8 / 2 / 0) | 12.1× | 0.86 | 1.1 / 3.2 |
+| ecommerce_small | 2,000 orders | calibration | 100 | 1.09 / 1.24 / 9.4 | 96/100 | 23 (14 / 7 / 2) | 7.1× | 0.86 | 5.4 / 20.0 |
+| ecommerce_medium | 8,000 orders | **held out** | 100 | 1.09 / 1.22 / 8.4 | 94/98 | 21 (13 / 7 / 1) | 8.5× | 0.88 | 4.4 / 8.4 |
+| ecommerce_large | 40,000 orders | **held out** | 100 | 1.07 / 1.05 / 5.8 | 91/95 | 18 (10 / 7 / 1) | 7.2× | 0.88 | 4.9 / 16.2 |
+| library_small | 300 books | calibration | 63 | 1.04 / 1.09 / 2.0 | 63/63 | 11 (8 / 2 / 1) | 2.9× | 0.80 | 3.5 / 6.7 |
+| library_large | 2,400 books | **held out** | 59 | 1.04 / 1.09 / 1.9 | 59/59 | 11 (7 / 3 / 1) | 6.9× | 0.80 | 3.9 / 7.0 |
 
-Across all five: **74 verified rewrites measured — 58 faster, 12 indistinguishable, 2 slower.**
-Largest measured effects: the MAD query 2320 ms → 4.8 ms (small); "customers with a big order"
-12.4 s → 4.9 ms (large); per-product item counts 8.5 s → 37 ms (large).
+Across all five: **84 verified rewrites measured: 52 faster, 26 indistinguishable, 6 slower.** The median
+q-error is 1.0 on every database.
+Largest measured effects (original → rewrite, medians): "customers with a big order" 16.5 s → 6.6 ms and
+"orders per customer" 19.4 s → 25 ms on the larger databases; the MAD query 3.1 s → 5.9 ms.
 
-Rewrite planning: median 3–4 ms, p95 ≤ 26 ms. Verification executes the original once more, so it
-costs one run of the original query.
+Overhead is the optimizer's own analysis time (it does not run the query). It depends on the machine: the
+run was on a laptop, and the previous version of the code measured about the same on it at the time of the
+comparison (19-34 ms total per analysis against 22-38 ms now, on three sample queries).
+
+**What changed since the earlier run** (58 faster / 12 same / 2 slower of 74):
+
+- The correctness audit made more queries rewritable (`ORDER BY ... LIMIT` is now verified instead of
+  rejected), so there are more rewrites to measure (84 instead of 74).
+- The first run after the audit had 14 slower rewrites: correlated `EXISTS` / `NOT EXISTS` / `COUNT(*)`
+  subqueries that SQLite already answers with one index probe per outer row were being turned into joins, and
+  that was slower in every such case. The rewrite engine now leaves those alone on SQLite
+  (`cheap_index_probe`: the correlation column leads an index and, for aggregates, matches at most 50 rows per
+  probe), and says why in the result. That brought it to 6 slower.
 
 Not measured: queries whose original exceeds the 20 s benchmark statement timeout, and rewrites
 whose verification could not finish within it (reported `unverified` and withheld — 1 on medium, 6 on large).
@@ -59,8 +71,9 @@ Overall q-error geomean on ecommerce_small: 2.16 → 1.12; queries within 2×: 8
 
 ## Known remaining issues
 
-- One semi-join shape (`categories IN (products with a high price)`) is slower on the medium and large
-  databases (ratio 0.59 and 0.42): the cost model ranks the DISTINCT semi-join below SQLite's IN-list.
+- All 6 slower rewrites are uncorrelated `IN (subquery)` → semi-join (ratios 0.41 to 0.97, most above 0.85):
+  the cost model ranks the DISTINCT semi-join below SQLite's IN-list. A recalibration or an explicit rule for
+  this shape is the next step.
 - Largest remaining estimation errors: comparisons against a correlated group average
   (`x > (SELECT AVG(…) … WHERE same group)`, default selectivity) and DISTINCT over scalar subqueries.
 - The calibration is machine-specific (units ≈ ms on the machine that ran the fit); re-run

@@ -103,6 +103,12 @@ decorrelates subqueries and plans semi-/anti-joins itself, and on the benchmark 
 were slower there in 19 of 49 measured cases while the calibrated model agreed with the measurement in
 only 13 of 42 decisions. The rules themselves stay correct on DuckDB (tested by forcing them).
 
+On **SQLite** a correlated subquery whose correlation column leads an index is also left as written
+(`cheap_index_probe` in `sql_rewrite/common.py`): the engine already answers it with one index probe per
+outer row, and turning it into a join measured slower in every such benchmark case. `EXISTS` / `NOT EXISTS`
+/ correlated `IN` qualify whatever the number of matching rows (they stop at the first match); `COUNT` / `SUM`
+style scalars qualify when a probe matches at most `PROBE_MAX_FANOUT` (50) rows. The rejection reason says so.
+
 ## Cost model and calibration
 
 `cost.py` counts the *work* a candidate does — statements, rows scanned, pages read, B-tree probe steps
